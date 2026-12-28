@@ -185,8 +185,8 @@ func parseSuwayomiOverrides(form map[string][]string) map[int64]int64 {
 
 // apiSuwayomiTest handles GET /api/suwayomi/test.
 //
-// Builds a fresh client from current Settings, calls Ping (which itself runs
-// ListCategories), and returns {ok, category_count, error}. 5 second timeout
+// Builds a fresh client from current Settings and runs the same category
+// query as Ping to return {ok, category_count, error}. 5 second timeout
 // caps the round-trip so the UI never hangs.
 func (h *Handler) apiSuwayomiTest(w http.ResponseWriter, r *http.Request) {
 	settings, err := h.store.GetSettings()

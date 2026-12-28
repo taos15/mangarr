@@ -11,22 +11,29 @@ import (
 	"github.com/gavinmcfall/mangarr/internal/model"
 )
 
-// suwayomiStubServer returns an httptest server that mimics the subset of the
-// Suwayomi REST API mangarr's web handlers care about: /api/v1/category.
-// The categories slice is what /api/v1/category returns. status overrides the
-// HTTP status (0 = default 200 OK).
+// suwayomiStubServer serves the upstream GraphQL category query. status
+// overrides the HTTP status (0 = default 200 OK).
 func suwayomiStubServer(t *testing.T, categories []map[string]any, status int) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.Contains(r.URL.Path, "/api/v1/category"):
+		case r.Method == http.MethodPost && r.URL.Path == "/api/graphql":
+			var req struct{ Query string }
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !strings.Contains(req.Query, "categories") {
+				t.Errorf("unexpected GraphQL operation: %q (%v)", req.Query, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			if status != 0 {
 				w.WriteHeader(status)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			body, _ := json.Marshal(categories)
-			w.Write(body)
+			nodes := categories
+			if nodes == nil {
+				nodes = []map[string]any{}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"categories": map[string]any{"nodes": nodes}}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -674,13 +681,11 @@ func TestActivityPageRendersViaLabels(t *testing.T) {
 	}
 }
 
-// Ensure the suwayomi endpoint returns 503 if Kavita library JSON contains an
-// item with an integer-like ID field (guard against an int/int64 mismatch on
-// the wire). Sanity check, mostly for parser stability.
+// Category refresh exposes the upstream fields in sorted order.
 func TestSuwayomiCategoriesEndpoint(t *testing.T) {
 	cats := []map[string]any{
-		{"id": 1, "name": "A", "order": 0},
 		{"id": 2, "name": "B", "order": 1},
+		{"id": 1, "name": "A", "order": 0},
 	}
 	srv := suwayomiStubServer(t, cats, 0)
 	defer srv.Close()
@@ -698,8 +703,45 @@ func TestSuwayomiCategoriesEndpoint(t *testing.T) {
 	if len(resp.Categories) != 2 {
 		t.Fatalf("want 2 categories, got %d", len(resp.Categories))
 	}
-	if resp.Categories[0].Name != "A" {
-		t.Errorf("want first category 'A', got %q", resp.Categories[0].Name)
+	if got, want := resp.Categories[0], (suwayomiCategoryDTO{ID: 1, Name: "A", Order: 0}); got != want {
+		t.Errorf("first category: got %+v, want %+v", got, want)
+	}
+}
+
+func TestSuwayomiWebCategoryEmptyAndGraphQLError(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		wantOK        bool
+		refreshStatus int
+	}{
+		{"empty", `{"data":{"categories":{"nodes":[]}}}`, true, http.StatusOK},
+		{"GraphQL error", `{"errors":[{"message":"fixture-secret"}]}`, false, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/api/graphql" {
+					http.NotFound(w, r)
+					return
+				}
+				w.Write([]byte(tc.payload))
+			}))
+			defer srv.Close()
+			h := newSuwayomiHandler(srv.URL, nil, nil)
+			test := httptest.NewRecorder()
+			h.ServeHTTP(test, httptest.NewRequest(http.MethodGet, "/api/suwayomi/test", nil))
+			var response suwayomiTestResponse
+			if err := json.Unmarshal(test.Body.Bytes(), &response); err != nil || test.Code != http.StatusOK || response.Ok != tc.wantOK || response.CategoryCount != 0 || (response.Error == "") != tc.wantOK {
+				t.Fatalf("connection check: status %d, response %s", test.Code, test.Body.String())
+			}
+			refresh := httptest.NewRecorder()
+			h.ServeHTTP(refresh, httptest.NewRequest(http.MethodGet, "/api/suwayomi/categories", nil))
+			if refresh.Code != tc.refreshStatus || (tc.wantOK && !strings.Contains(refresh.Body.String(), `"categories":[]`)) {
+				t.Fatalf("category refresh: status %d, response %s", refresh.Code, refresh.Body.String())
+			}
+			if strings.Contains(test.Body.String()+refresh.Body.String(), "fixture-secret") {
+				t.Fatal("category error leaked upstream text")
+			}
+		})
 	}
 }
 

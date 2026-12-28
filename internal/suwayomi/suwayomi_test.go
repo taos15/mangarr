@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -16,9 +17,12 @@ import (
 
 // ----- helpers -----
 
-// catJSON is the response payload shape for GET /api/v1/category.
+// catJSON is the GraphQL category response. A nil fixture represents no nodes.
 func catJSON(cats []Category) string {
-	b, _ := json.Marshal(cats)
+	if cats == nil {
+		cats = []Category{}
+	}
+	b, _ := json.Marshal(map[string]any{"data": map[string]any{"categories": map[string]any{"nodes": cats}}})
 	return string(b)
 }
 
@@ -122,7 +126,7 @@ func TestSimpleLoginLogsInOnceThenSendsCookie(t *testing.T) {
 			}
 			http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: "session-abc"})
 			w.WriteHeader(http.StatusSeeOther)
-		case "/api/v1/category":
+		case "/api/graphql":
 			atomic.AddInt32(&listHits, 1)
 			if c, _ := r.Cookie("JSESSIONID"); c != nil {
 				sawCookie = c.Value
@@ -159,7 +163,7 @@ func TestUILoginLogsInOnceThenSendsBearer(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/graphql":
-			// Could be the login mutation OR a library query — disambiguate by body.
+			// Login and category retrieval share the GraphQL endpoint.
 			body, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(body), "login(input") {
 				atomic.AddInt32(&loginHits, 1)
@@ -167,10 +171,6 @@ func TestUILoginLogsInOnceThenSendsBearer(t *testing.T) {
 				io.WriteString(w, `{"data":{"login":{"accessToken":"jwt-xyz","refreshToken":"r-xyz"}}}`)
 				return
 			}
-			// Library query path — assert bearer presented.
-			sawAuth = r.Header.Get("Authorization")
-			io.WriteString(w, libraryJSON(nil))
-		case "/api/v1/category":
 			atomic.AddInt32(&listHits, 1)
 			sawAuth = r.Header.Get("Authorization")
 			io.WriteString(w, catJSON(nil))
@@ -205,10 +205,17 @@ func Test401TriggersReloginAndRetryThenSucceeds(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/graphql":
-			n := atomic.AddInt32(&loginHits, 1)
-			io.WriteString(w, `{"data":{"login":{"accessToken":"jwt-`+strconv.Itoa(int(n))+`","refreshToken":"r"}}}`)
-		case "/api/v1/category":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "login(input") {
+				n := atomic.AddInt32(&loginHits, 1)
+				io.WriteString(w, `{"data":{"login":{"accessToken":"jwt-`+strconv.Itoa(int(n))+`","refreshToken":"r"}}}`)
+				return
+			}
 			listAttempts++
+			if got, want := r.Header.Get("Authorization"), "Bearer jwt-"+strconv.Itoa(listAttempts); got != want {
+				handlerErr(t, w, "attempt %d did not use the current session", listAttempts)
+				return
+			}
 			if listAttempts == 1 {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -237,12 +244,19 @@ func Test401TriggersReloginAndRetryThenSucceeds(t *testing.T) {
 }
 
 func TestPersistent401SurfacesAuthError(t *testing.T) {
+	var listAttempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/graphql":
-			io.WriteString(w, `{"data":{"login":{"accessToken":"jwt","refreshToken":"r"}}}`)
-		case "/api/v1/category":
+			body, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(body), "login(input") {
+				io.WriteString(w, `{"data":{"login":{"accessToken":"jwt","refreshToken":"r"}}}`)
+				return
+			}
+			listAttempts.Add(1)
 			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			handlerErr(t, w, "unexpected path %s", r.URL.Path)
 		}
 	}))
 	defer srv.Close()
@@ -254,6 +268,9 @@ func TestPersistent401SurfacesAuthError(t *testing.T) {
 	}
 	if !errors.Is(err, ErrAuth) {
 		t.Fatalf("want ErrAuth, got %v", err)
+	}
+	if got := listAttempts.Load(); got != 2 {
+		t.Fatalf("want two category attempts, got %d", got)
 	}
 }
 
@@ -299,23 +316,83 @@ func TestSimpleLoginUpstreamOutageDoesNotWrapErrAuth(t *testing.T) {
 
 // ----- ListCategories sorts -----
 
-func TestListCategoriesSortsByOrder(t *testing.T) {
+func TestCategoriesGraphQLReplacesUnavailableREST(t *testing.T) {
+	var restHits, graphHits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, catJSON([]Category{
-			{ID: 3, Name: "C", Order: 2},
-			{ID: 1, Name: "A", Order: 0},
-			{ID: 2, Name: "B", Order: 1},
-		}))
+		if r.URL.Path == "/api/v1/category" {
+			restHits.Add(1)
+			http.NotFound(w, r)
+			return
+		}
+		var req struct{ Query string }
+		if r.Method != http.MethodPost || r.URL.Path != "/api/graphql" ||
+			json.NewDecoder(r.Body).Decode(&req) != nil ||
+			!strings.Contains(strings.Join(strings.Fields(req.Query), " "), "categories { nodes { id name order } }") {
+			handlerErr(t, w, "unexpected category operation: %s %s %q", r.Method, r.URL.Path, req.Query)
+			return
+		}
+		graphHits.Add(1)
+		io.WriteString(w, `{"data":{"categories":{"nodes":[{"id":3,"name":"Same order first","order":1},{"id":0,"name":"Default","order":0},{"id":2,"name":"Same order second","order":1}]}}}`)
 	}))
 	defer srv.Close()
 
 	c := New(srv.URL, NoAuth{})
-	got, err := c.ListCategories(context.Background())
-	if err != nil {
-		t.Fatalf("ListCategories: %v", err)
+	want := []Category{{ID: 0, Name: "Default", Order: 0}, {ID: 3, Name: "Same order first", Order: 1}, {ID: 2, Name: "Same order second", Order: 1}}
+	if got, err := c.ListCategories(context.Background()); err != nil || !slices.Equal(got, want) {
+		t.Errorf("ListCategories: got %+v, err %v; want %+v", got, err, want)
 	}
-	if len(got) != 3 || got[0].ID != 1 || got[1].ID != 2 || got[2].ID != 3 {
-		t.Fatalf("not sorted by order: %#v", got)
+	if err := c.Ping(context.Background()); err != nil {
+		t.Errorf("Ping: %v", err)
+	}
+	if rest, graph := restHits.Load(), graphHits.Load(); rest != 0 || graph != 2 {
+		t.Errorf("requests: REST=%d GraphQL=%d; want REST=0 GraphQL=2", rest, graph)
+	}
+}
+
+func TestCategoryGraphQLResultValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload, wantError string
+	}{
+		{"empty", `{"data":{"categories":{"nodes":[]}}}`, ""},
+		{"no data", `{}`, "missing category nodes"},
+		{"null categories", `{"data":{"categories":null}}`, "missing category nodes"},
+		{"null nodes", `{"data":{"categories":{"nodes":null}}}`, "missing category nodes"},
+		{"null row", `{"data":{"categories":{"nodes":[null]}}}`, "incomplete category node"},
+		{"missing order", `{"data":{"categories":{"nodes":[{"id":0,"name":"Default"}]}}}`, "incomplete category node"},
+		{"invalid order type", `{"data":{"categories":{"nodes":[{"id":0,"name":"Default","order":"fixture-secret"}]}}}`, "invalid GraphQL response"},
+		{"malformed JSON", `{"data":`, "decode"},
+		{"trailing content", `{"data":{"categories":{"nodes":[]}}}junk`, "invalid GraphQL response"},
+		{"GraphQL error", `{"errors":[{"message":"fixture-secret"}]}`, "GraphQL query failed"},
+		{"partial GraphQL result", `{"data":{"categories":{"nodes":[]}},"errors":[{"message":"fixture-secret"}]}`, "GraphQL query failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.payload)
+			}))
+			defer srv.Close()
+			c := New(srv.URL, NoAuth{})
+			cats, err := c.ListCategories(context.Background())
+			if tc.wantError == "" {
+				if err != nil || cats == nil || len(cats) != 0 {
+					t.Fatalf("want a successful empty list, got %#v, %v", cats, err)
+				}
+				return
+			}
+			if cats != nil || err == nil || !strings.Contains(err.Error(), tc.wantError) || strings.Contains(err.Error(), "fixture-secret") {
+				t.Fatalf("want no categories and safe error containing %q, got %#v, %v", tc.wantError, cats, err)
+			}
+		})
+	}
+}
+
+func TestCategoryUILoginDoesNotExposeGraphQLErrorText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"errors":[{"message":"fixture-secret"}]}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, &UILoginAuth{Username: "u", Password: "fixture-secret"})
+	if err := c.Ping(context.Background()); !errors.Is(err, ErrAuth) || strings.Contains(err.Error(), "fixture-secret") {
+		t.Fatalf("want safe ErrAuth, got %v", err)
 	}
 }
 

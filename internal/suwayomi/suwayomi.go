@@ -235,7 +235,7 @@ func (u *UILoginAuth) EnsureSession(ctx context.Context, base string, httpClient
 	if err != nil {
 		return fmt.Errorf("suwayomi ui_login marshal: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/graphql", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+graphQLPath, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("suwayomi ui_login request: %w", err)
 	}
@@ -272,9 +272,9 @@ func (u *UILoginAuth) EnsureSession(ctx context.Context, base string, httpClient
 		return fmt.Errorf("suwayomi ui_login decode: %w", err)
 	}
 	// GraphQL surfaces auth failures as a 2xx + errors[] payload, so
-	// these stay wrapped as ErrAuth.
+	// these stay wrapped as ErrAuth. Do not echo server text from login.
 	if len(out.Errors) > 0 {
-		return fmt.Errorf("%w: %s", ErrAuth, out.Errors[0].Message)
+		return fmt.Errorf("%w: GraphQL login rejected", ErrAuth)
 	}
 	if out.Data.Login.AccessToken == "" {
 		return fmt.Errorf("%w: empty accessToken in login response", ErrAuth)
@@ -292,7 +292,7 @@ func (u *UILoginAuth) Invalidate() {
 	u.mu.Unlock()
 }
 
-// Category is one row from Suwayomi's GET /api/v1/category.
+// Category is one node from Suwayomi's GraphQL categories query.
 type Category struct {
 	ID    int64  `json:"id"`
 	Name  string `json:"name"`
@@ -352,9 +352,7 @@ func New(base string, auth Auth) *Client {
 	}
 }
 
-// Ping confirms reachability + auth in one call. It uses /api/v1/category
-// because it is light, authenticated, and present on every Suwayomi
-// build, which makes it a better health probe than the GraphQL surface.
+// Ping checks connectivity and authentication using the same query as category refresh.
 func (c *Client) Ping(ctx context.Context) error {
 	_, err := c.ListCategories(ctx)
 	return err
@@ -367,9 +365,49 @@ func (c *Client) Ping(ctx context.Context) error {
 // On a 401 it invalidates the cached session, re-logs in, and retries
 // exactly once. Two consecutive 401s surface as ErrAuth.
 func (c *Client) ListCategories(ctx context.Context) ([]Category, error) {
-	var out []Category
-	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/category", nil, &out); err != nil {
+	const query = `query ListCategories { categories { nodes { id name order } } }`
+	body, err := json.Marshal(map[string]string{"query": query})
+	if err != nil {
+		return nil, fmt.Errorf("suwayomi categories marshal: %w", err)
+	}
+	var response struct {
+		Data struct {
+			Categories struct {
+				Nodes []struct {
+					ID    *int64  `json:"id"`
+					Name  *string `json:"name"`
+					Order *int    `json:"order"`
+				} `json:"nodes"`
+			} `json:"categories"`
+		} `json:"data"`
+		Errors []json.RawMessage `json:"errors"`
+	}
+	if err := c.doRequest(ctx, http.MethodPost, graphQLPath, body, func(dec *json.Decoder) error {
+		if err := dec.Decode(&response); err != nil {
+			return errors.New("invalid GraphQL response")
+		}
+		// A successful first decode alone does not rule out trailing garbage.
+		var extra json.RawMessage
+		if err := dec.Decode(&extra); err != io.EOF {
+			return errors.New("invalid GraphQL response")
+		}
+		return nil
+	}); err != nil {
 		return nil, err
+	}
+	if len(response.Errors) > 0 {
+		return nil, errors.New("suwayomi categories: GraphQL query failed")
+	}
+	nodes := response.Data.Categories.Nodes
+	if nodes == nil {
+		return nil, errors.New("suwayomi categories: missing category nodes")
+	}
+	out := make([]Category, 0, len(nodes))
+	for _, node := range nodes {
+		if node.ID == nil || node.Name == nil || node.Order == nil {
+			return nil, errors.New("suwayomi categories: incomplete category node")
+		}
+		out = append(out, Category{ID: *node.ID, Name: *node.Name, Order: *node.Order})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Order < out[j].Order })
 	return out, nil
@@ -774,18 +812,22 @@ func (c *Client) InFlightCountForSource(ctx context.Context, sourceID string) (i
 	return n, nil
 }
 
+const graphQLPath = "/api/graphql"
+
 // doGraphQL POSTs a pre-marshalled GraphQL request body to /api/graphql
-// and returns the raw response bytes. It runs through doJSON so auth,
+// and returns the raw response bytes. It runs through doRequest so auth,
 // 401-retry, and error wrapping are handled the same as REST endpoints.
 //
 // Callers unmarshal the returned bytes themselves so they can declare
 // per-query struct shapes without leaking concrete types into this
-// helper. This is the single GraphQL entry point used by
+// helper. It is used by
 // ListLibraryWithCategories, ListChapters, and the bulk-download
 // EnqueueChapterDownloads / GetDownloadStatus methods.
 func (c *Client) doGraphQL(ctx context.Context, body []byte) ([]byte, error) {
 	var raw json.RawMessage
-	if err := c.doJSON(ctx, http.MethodPost, "/api/graphql", body, &raw); err != nil {
+	if err := c.doRequest(ctx, http.MethodPost, graphQLPath, body, func(dec *json.Decoder) error {
+		return dec.Decode(&raw)
+	}); err != nil {
 		return nil, err
 	}
 	return []byte(raw), nil
@@ -840,15 +882,9 @@ func sanitiseSegment(in, fallback string) string {
 	return out
 }
 
-// doJSON is the single request entry point used by every public method.
-// It runs EnsureSession, signs the request via Auth.Apply, makes the
-// call, and — on a 401 — invalidates the session, re-runs EnsureSession,
-// and retries exactly once. Two consecutive 401s surface as ErrAuth.
-//
-// reqBody is nil for GETs and a JSON []byte for POSTs. out is decoded
-// from the response body on 2xx. out may be nil if the caller does not
-// care about the response payload.
-func (c *Client) doJSON(ctx context.Context, method, path string, reqBody []byte, out any) error {
+// doRequest handles the authenticated request and retries a 401 once after
+// reauthentication. decode handles a successful response; nil drains it.
+func (c *Client) doRequest(ctx context.Context, method, path string, reqBody []byte, decode func(*json.Decoder) error) error {
 	build := func() (*http.Request, error) {
 		var body io.Reader
 		if reqBody != nil {
@@ -878,7 +914,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody []byte
 			c.auth.Invalidate()
 			continue
 		}
-		done, err := c.tryOnce(req, method, path, out)
+		done, err := c.tryOnce(req, method, path, decode)
 		if err != nil || done {
 			return err
 		}
@@ -892,7 +928,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody []byte
 // (done=false, err=nil) when the caller should re-auth + retry. The
 // response body is always closed before return — no defer-in-loop
 // footgun.
-func (c *Client) tryOnce(req *http.Request, method, path string, out any) (bool, error) {
+func (c *Client) tryOnce(req *http.Request, method, path string, decode func(*json.Decoder) error) (bool, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return true, fmt.Errorf("suwayomi %s %s: %w", method, path, err)
@@ -916,8 +952,8 @@ func (c *Client) tryOnce(req *http.Request, method, path string, out any) (bool,
 		io.Copy(io.Discard, resp.Body)
 		return true, fmt.Errorf("suwayomi %s %s status %d", method, path, resp.StatusCode)
 	}
-	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if decode != nil {
+		if err := decode(json.NewDecoder(resp.Body)); err != nil {
 			return true, fmt.Errorf("suwayomi %s %s decode: %w", method, path, err)
 		}
 	} else {
