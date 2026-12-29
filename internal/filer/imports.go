@@ -31,6 +31,7 @@ type ImportStore interface {
 	PlacementTitle(sourceDir, libraryRoot string) (string, error)
 	ListReviews(sourceDir string) (map[string]Review, error)
 	SaveComparison(source string, review Review) error
+	MarkLibraryChanged(path string) error
 }
 
 func importInfo(path string) (os.FileInfo, error) {

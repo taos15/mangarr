@@ -450,9 +450,8 @@ func TestRunOnceRecordsErrorOnFilerFailure(t *testing.T) {
 	}
 }
 
-// TestRunOnceRecordsErrorOnKavitaFailure proves a Kavita failure must NOT
-// poison the dedup map. The second same-binding series in this tick MUST
-// retry the scan (so a transient blip is recoverable within one tick).
+// TestRunOnceRecordsErrorOnKavitaFailure proves a Kavita failure is visible
+// once per library and pass without undoing filing.
 func TestRunOnceRecordsErrorOnKavitaFailure(t *testing.T) {
 	rec := &recorder{errScan: errors.New("kavita 502")}
 	series := []model.Series{
@@ -475,8 +474,8 @@ func TestRunOnceRecordsErrorOnKavitaFailure(t *testing.T) {
 	if len(rec.scanned) != 0 {
 		t.Fatalf("Kavita injected errScan but scanned slice has entries: %v", rec.scanned)
 	}
-	if got := rec.countActions(model.ActionError); got != 2 {
-		t.Fatalf("expected 2 ActionError (one per failed scan attempt), got %d (activity=%+v)", got, rec.activity)
+	if got := rec.countActions(model.ActionError); got != 1 {
+		t.Fatalf("expected 1 ActionError (one scan attempt per pass), got %d (activity=%+v)", got, rec.activity)
 	}
 	if got := rec.countActions(model.ActionScanTriggered); got != 0 {
 		t.Fatalf("expected 0 ActionScanTriggered on failure, got %d", got)

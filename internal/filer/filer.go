@@ -332,6 +332,9 @@ func (f *Filer) File(series, srcDir, dstRoot string) error {
 				}
 				return fmt.Errorf("upgrade %s: %w", p.DstPath, err)
 			}
+			if err := f.Imports.MarkLibraryChanged(dstRoot); err != nil {
+				return fmt.Errorf("record library change: %w", err)
+			}
 		case PlanRepair:
 			if err := f.repairImport(filepath.Clean(srcDir), filepath.Clean(dstRoot), p); err != nil {
 				if errors.Is(err, errRepairDeferred) {
@@ -354,6 +357,11 @@ func (f *Filer) File(series, srcDir, dstRoot string) error {
 			src, err := importInfo(p.SrcPath)
 			if err != nil {
 				return err
+			}
+			if f.Imports != nil { // before placement, so an interruption cannot lose it
+				if err := f.Imports.MarkLibraryChanged(dstRoot); err != nil {
+					return fmt.Errorf("record library change: %w", err)
+				}
 			}
 			actual, err := f.place(p.SrcPath, p.DstPath)
 			if errors.Is(err, os.ErrExist) {

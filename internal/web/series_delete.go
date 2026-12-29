@@ -115,6 +115,10 @@ func (h *Handler) apiSeriesDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if dst != "" {
+			if err := h.store.MarkLibraryChanged(dst); err != nil {
+				http.Error(w, "record library change: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 			dirs = append(dirs, dst)
 		}
 		if err := binSeriesFiles(h.recycleBin, dirs, time.Now()); err != nil {

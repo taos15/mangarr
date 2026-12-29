@@ -262,6 +262,10 @@ func (h *Handler) apiSeriesChapterRemove(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if err := h.store.MarkLibraryChanged(entry.DstRoot); err != nil {
+		http.Error(w, "record library change: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	if _, err := h.recycleBin.Send(target, time.Now()); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return

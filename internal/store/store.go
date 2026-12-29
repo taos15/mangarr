@@ -415,8 +415,8 @@ func (s *Store) ListActivity(limit int) ([]model.ActivityEntry, error) {
 func (s *Store) BeginSeriesAssignment(id int64, previousRoot string, binding model.Binding) error {
 	res, err := s.db.Exec(`UPDATE series SET assignment_recovery_root=?
 WHERE id=? AND status=? AND assignment_recovery_root=? AND EXISTS
- (SELECT 1 FROM bindings WHERE id=? AND library_root=? AND kavita_lib_id=?)`,
-		binding.LibraryRoot, id, string(model.StatusUnmatched), previousRoot, binding.ID, binding.LibraryRoot, binding.KavitaLibID)
+ (SELECT 1 FROM bindings WHERE id=? AND library_root=? AND kavita_lib_id=? AND komga_lib_id=?)`,
+		binding.LibraryRoot, id, string(model.StatusUnmatched), previousRoot, binding.ID, binding.LibraryRoot, binding.KavitaLibID, binding.KomgaLibID)
 	return assignmentChanged(res, err)
 }
 
@@ -428,8 +428,8 @@ func (s *Store) SaveSeriesAssignment(id int64, binding model.Binding, status mod
 		return fmt.Errorf("invalid assignment result")
 	}
 	res, err := s.db.Exec(`UPDATE series SET manual_binding_id=?, current_binding_id=?, status=?, assignment_recovery_root='', missing_since=NULL, updated_at=CURRENT_TIMESTAMP
-WHERE id=? AND status=? AND assignment_recovery_root=? AND EXISTS (SELECT 1 FROM bindings WHERE id=? AND library_root=? AND kavita_lib_id=?)`,
-		binding.ID, binding.ID, string(status), id, string(model.StatusUnmatched), binding.LibraryRoot, binding.ID, binding.LibraryRoot, binding.KavitaLibID)
+WHERE id=? AND status=? AND assignment_recovery_root=? AND EXISTS (SELECT 1 FROM bindings WHERE id=? AND library_root=? AND kavita_lib_id=? AND komga_lib_id=?)`,
+		binding.ID, binding.ID, string(status), id, string(model.StatusUnmatched), binding.LibraryRoot, binding.ID, binding.LibraryRoot, binding.KavitaLibID, binding.KomgaLibID)
 	return assignmentChanged(res, err)
 }
 
@@ -525,7 +525,7 @@ func (s *Store) GetCachedClassification(titleNorm string) (model.ContentType, bo
 // ListBindings returns all bindings ordered by name. Stable order matters
 // for UI rendering; ID would also be stable but Name reads better in lists.
 func (s *Store) ListBindings() ([]model.Binding, error) {
-	rows, err := s.db.Query(`SELECT id, name, library_root, kavita_lib_id, default_is_adult FROM bindings ORDER BY name`)
+	rows, err := s.db.Query(`SELECT id, name, library_root, kavita_lib_id, komga_lib_id, default_is_adult FROM bindings ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("list bindings: %w", err)
 	}
@@ -535,7 +535,7 @@ func (s *Store) ListBindings() ([]model.Binding, error) {
 	for rows.Next() {
 		var b model.Binding
 		var isAdult int64
-		if err := rows.Scan(&b.ID, &b.Name, &b.LibraryRoot, &b.KavitaLibID, &isAdult); err != nil {
+		if err := rows.Scan(&b.ID, &b.Name, &b.LibraryRoot, &b.KavitaLibID, &b.KomgaLibID, &isAdult); err != nil {
 			return nil, fmt.Errorf("scan binding: %w", err)
 		}
 		b.DefaultIsAdult = isAdult != 0
@@ -599,8 +599,8 @@ func (s *Store) SaveBindings(in []model.Binding) error {
 		}
 		if b.ID == 0 {
 			res, err := tx.Exec(
-				`INSERT INTO bindings (name, library_root, kavita_lib_id, default_is_adult) VALUES (?, ?, ?, ?)`,
-				b.Name, b.LibraryRoot, b.KavitaLibID, isAdult,
+				`INSERT INTO bindings (name, library_root, kavita_lib_id, komga_lib_id, default_is_adult) VALUES (?, ?, ?, ?, ?)`,
+				b.Name, b.LibraryRoot, b.KavitaLibID, b.KomgaLibID, isAdult,
 			)
 			if err != nil {
 				return fmt.Errorf("insert binding %q: %w", b.Name, err)
@@ -612,11 +612,11 @@ func (s *Store) SaveBindings(in []model.Binding) error {
 			b.ID = id
 		} else {
 			_, err := tx.Exec(
-				`INSERT INTO bindings (id, name, library_root, kavita_lib_id, default_is_adult)
-				 VALUES (?, ?, ?, ?, ?)
+				`INSERT INTO bindings (id, name, library_root, kavita_lib_id, komga_lib_id, default_is_adult)
+				 VALUES (?, ?, ?, ?, ?, ?)
 				 ON CONFLICT(id) DO UPDATE SET name=excluded.name, library_root=excluded.library_root,
-				   kavita_lib_id=excluded.kavita_lib_id, default_is_adult=excluded.default_is_adult`,
-				b.ID, b.Name, b.LibraryRoot, b.KavitaLibID, isAdult,
+				   kavita_lib_id=excluded.kavita_lib_id, komga_lib_id=excluded.komga_lib_id, default_is_adult=excluded.default_is_adult`,
+				b.ID, b.Name, b.LibraryRoot, b.KavitaLibID, b.KomgaLibID, isAdult,
 			)
 			if err != nil {
 				return fmt.Errorf("upsert binding id=%d: %w", b.ID, err)

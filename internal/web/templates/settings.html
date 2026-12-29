@@ -127,12 +127,36 @@
     </div>
   </div>
 
+  <!-- Komga Connection -->
+  <div class="settings-card">
+    <div class="settings-card-header">
+      <p class="settings-card-title">Komga Connection</p>
+      <p class="settings-card-desc">Optional. The API key must belong to an admin user, which Komga requires for library scans.</p>
+    </div>
+    <div class="settings-card-body">
+      <div class="settings-row">
+        <label class="settings-label">Base URL</label>
+        <div class="settings-input-wrap">
+          <input type="url" name="komga_base_url" value="{{.Settings.KomgaBaseURL}}"
+            placeholder="http://komga:25600">
+        </div>
+      </div>
+      <div class="settings-row">
+        <label class="settings-label">API Key</label>
+        <div class="settings-input-wrap">
+          <input type="text" name="komga_api_key" value="{{.Settings.KomgaAPIKey}}">
+          {{with .KomgaLibError}}<p class="settings-note">Could not list libraries: {{.}}</p>{{end}}
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Library Bindings (Plan B v2) -->
   <div class="settings-card">
     <div class="settings-card-header has-action">
       <div>
         <p class="settings-card-title">Library Bindings</p>
-        <p class="settings-card-desc">Each binding is one library destination. A name (e.g. <em>Manga</em>, <em>Manhwa 18+</em>), a filesystem root, a Kavita library, and a default 18+ flag. Classification rules and Suwayomi category overrides below route series here.</p>
+        <p class="settings-card-desc">Each binding is one library destination. A name (e.g. <em>Manga</em>, <em>Manhwa 18+</em>), a filesystem root, optional Kavita and Komga libraries, and a default 18+ flag. Classification rules and Suwayomi category overrides below route series here.</p>
       </div>
       <button type="button" class="btn-sm" onclick="addBindingRow()">+ Add Binding</button>
     </div>
@@ -187,6 +211,14 @@
             onchange="window.fillBindingRootFromKavita && window.fillBindingRootFromKavita(this)">
             <option value="0" data-folder="">(none)</option>
             {{range .KavitaLibraries}}<option value="{{.ID}}" data-folder="{{kavitaLibFirstFolder .}}">{{.Name}}{{with kavitaLibFirstFolder .}} &mdash; {{.}}{{end}}</option>{{end}}
+          </select>
+        </label>
+        <label class="binding-field">
+          <span class="binding-field-label">Komga Library</span>
+          <select name="binding_komga_lib___NEW_IDX__"
+            onchange="window.fillBindingRootFromKavita && window.fillBindingRootFromKavita(this)">
+            <option value="" data-folder="">(none)</option>
+            {{range .KomgaLibraries}}<option value="{{.ID}}" data-folder="{{.Root}}">{{.Name}}{{with .Root}} &mdash; {{.}}{{end}}</option>{{end}}
           </select>
         </label>
         <label class="binding-adult">
@@ -596,7 +628,7 @@
 <!-- Sticky save footer — outside the form; stays visible while scrolling.
      The button submits via JS because the form tag is further up the DOM. -->
 <div class="settings-footer">
-  <span class="settings-note">Kavita connection, file mode, and poll interval take effect on the next restart.</span>
+  <span class="settings-note">Reader connections, file mode, and poll interval take effect on the next restart.</span>
   <button type="button" class="btn btn-primary"
     onclick="document.querySelector('form[method=POST]').submit()">Save settings</button>
 </div>

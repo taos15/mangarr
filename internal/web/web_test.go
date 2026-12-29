@@ -436,6 +436,7 @@ func (f *fakeStore) MarkBulkJobChapterFed(jobID, chapterID int64) error {
 
 // --- Series lifecycle stubs (series-lifecycle-reconciliation) ---
 
+func (f *fakeStore) MarkLibraryChanged(path string) error                   { return nil }
 func (f *fakeStore) UnownedChapter(sourcePath, path string) (string, error) { return "", nil }
 
 func (f *fakeStore) GetSeriesByID(id int64) (model.Series, error) {

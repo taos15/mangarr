@@ -7,6 +7,7 @@
 //   - classifier (AniList lookup, store-backed cache)
 //   - filer      (rename + hardlink/move/copy)
 //   - kavita     (library scan trigger)
+//   - komga      (optional library scan trigger)
 //   - poller     (orchestrate one pass; scheduler ticker)
 //   - web        (embedded HTMX UI + JSON API)
 //   - dbbackup   (scheduled VACUUM INTO + download API)
@@ -44,6 +45,7 @@ import (
 	"github.com/gavinmcfall/mangarr/internal/health"
 	healthchecks "github.com/gavinmcfall/mangarr/internal/health/checks"
 	"github.com/gavinmcfall/mangarr/internal/kavita"
+	"github.com/gavinmcfall/mangarr/internal/komga"
 	"github.com/gavinmcfall/mangarr/internal/mangadex"
 	"github.com/gavinmcfall/mangarr/internal/metrics"
 	"github.com/gavinmcfall/mangarr/internal/model"
@@ -151,9 +153,6 @@ func main() {
 	mangadexClient := classifier.NewCachingMangaDexClient(mangadexRaw, 24*time.Hour, 6*time.Hour)
 	clf.WithMangaDex(mangadexClient)
 
-	// ---- kavita client ----
-	kavitaClient := kavita.New(settings.KavitaBaseURL, settings.KavitaAPIKey)
-
 	// ---- filer ----
 	filr := &filer.Filer{
 		Mode:         settings.FileMode,
@@ -200,6 +199,7 @@ func main() {
 		Store:       st,
 		Bindings:    st,
 		Assignments: st,
+		Refreshes:   st,
 		RecycleBin:  bin,
 
 		// Library Map (Plan B) — fresh-per-call Suwayomi client built off
@@ -210,8 +210,17 @@ func main() {
 		SuwayomiClient: newSuwayomiClient,
 		Settings:       st,
 	}
+	// Readers are optional: an unconfigured one is neither called nor checked.
+	var readerChecks []health.Check
 	if settings.KavitaBaseURL != "" && settings.KavitaAPIKey != "" {
-		p.Kavita = kavitaClient
+		client := kavita.New(settings.KavitaBaseURL, settings.KavitaAPIKey)
+		p.Kavita = client
+		readerChecks = append(readerChecks, healthchecks.KavitaCheck(client))
+	}
+	if settings.KomgaBaseURL != "" && settings.KomgaAPIKey != "" {
+		client := komga.New(settings.KomgaBaseURL, settings.KomgaAPIKey)
+		p.Komga = client
+		readerChecks = append(readerChecks, healthchecks.KomgaCheck(client))
 	}
 
 	// ---- backup function (closure over db and config) ----
@@ -294,15 +303,14 @@ func main() {
 		}
 		return s.DownloadRoots
 	}
-	for _, check := range []health.Check{
+	for _, check := range append(readerChecks,
 		healthchecks.DownloadRootsCheck(downloadRootsLoader()),
 		libraryRootsHealthCheck(st),
-		healthchecks.KavitaCheck(kavitaClient),
 		healthchecks.AniListCheck(anilistEndpoint),
 		healthchecks.SQLiteCheck(st.DB()),
 		healthchecks.DiskSpaceCheck(downloadRootsLoader(), 15, 5),
 		healthchecks.RenameSchemeCheck(settingsLoader),
-	} {
+	) {
 		if err := healthReg.Register(check); err != nil {
 			log.Fatalf("health: %v", err)
 		}

@@ -161,6 +161,8 @@ type Poller struct {
 	Filer      Filer
 	Planner    Planner // optional; used by Preview only
 	Kavita     Kavita
+	Komga      Komga        // optional
+	Refreshes  RefreshStore // optional; see refreshReaders
 	Unmatched  UnmatchedSink
 	Activity   ActivityWriter
 	Metrics    MetricsSink // optional; nil disables all metric calls
@@ -255,8 +257,7 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 		return fmt.Errorf("load bindings: %w", err)
 	}
 
-	// Track which Kavita library IDs have been scanned SUCCESSFULLY this tick.
-	scanned := map[int64]bool{}
+	var filed []string // destination roots filed into during this pass
 
 	for _, s := range series {
 		// Persist the discovered series first so the Series page reflects
@@ -380,28 +381,9 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 			p.Metrics.IncFilesFiled(binding.Name)
 		}
 
-		// Trigger a Kavita scan against the binding's library (once per
-		// library per tick, gated on SUCCESS so a transient failure can
-		// be retried by the next same-binding series in this tick).
-		// KavitaLibID == 0 means "no Kavita scan needed" — skip silently.
-		if p.Kavita != nil && binding.KavitaLibID != 0 && !scanned[binding.KavitaLibID] {
-			if err := p.Kavita.ScanLibrary(binding.KavitaLibID); err != nil {
-				p.recordActivityVia(s.Title, model.ActionError, d.Via,
-					fmt.Sprintf("kavita scan library %d: %v", binding.KavitaLibID, err))
-				if p.Metrics != nil {
-					p.Metrics.IncKavitaScan("error")
-				}
-				// Do NOT mark scanned[id] — let next same-binding series retry.
-				continue
-			}
-			p.recordActivityVia(s.Title, model.ActionScanTriggered, d.Via,
-				fmt.Sprintf("library %d", binding.KavitaLibID))
-			if p.Metrics != nil {
-				p.Metrics.IncKavitaScan("success")
-			}
-			scanned[binding.KavitaLibID] = true
-		}
+		filed = append(filed, binding.LibraryRoot)
 	}
+	p.refreshReaders("", "", bindingByID, "", filed)
 
 	// GC the recycle bin at the end of each tick (best-effort).
 	if p.RecycleBin != nil {

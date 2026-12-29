@@ -32,6 +32,7 @@ var migrations = []migration{
 	{11, "assignment-recovery-root", migrateAssignmentRecoveryRoot},
 	{12, "file-imports", migrateFileImports},
 	{13, "series-identities", migrateSeriesIdentities},
+	{14, "reader-refreshes", migrateReaderRefreshes},
 }
 
 func migrateAssignmentRecoveryRoot(tx *sql.Tx) error {

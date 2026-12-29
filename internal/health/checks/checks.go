@@ -154,32 +154,37 @@ func libraryRootsCheck(listBindings func() ([]model.Binding, error), makeProbe f
 }
 
 // KavitaCheck returns a Check that verifies the Kavita client can authenticate.
-func KavitaCheck(client KavitaPinger) health.Check {
+func KavitaCheck(client KavitaPinger) health.Check { return readerCheck("kavita", "Kavita", client) }
+
+// KomgaCheck verifies the Komga URL and API key.
+func KomgaCheck(client KavitaPinger) health.Check { return readerCheck("komga", "Komga", client) }
+
+func readerCheck(id, name string, client KavitaPinger) health.Check {
 	return health.Check{
-		ID:   "kavita",
-		Name: "Kavita",
+		ID:   id,
+		Name: name,
 		Run: func(ctx context.Context) health.Result {
 			if client == nil {
 				return health.Result{
-					ID:          "kavita",
-					Name:        "Kavita",
+					ID:          id,
+					Name:        name,
 					Status:      health.StatusWarn,
-					Message:     "Kavita client not configured",
-					Remediation: "Set Kavita base URL and API key in Settings.",
+					Message:     name + " client not configured",
+					Remediation: "Set " + name + " base URL and API key in Settings.",
 				}
 			}
 			if err := client.Ping(ctx); err != nil {
 				return health.Result{
-					ID:          "kavita",
-					Name:        "Kavita",
+					ID:          id,
+					Name:        name,
 					Status:      health.StatusError,
-					Message:     "Kavita unreachable: " + err.Error(),
-					Remediation: "Check Kavita base URL, API key, and network connectivity.",
+					Message:     name + " unreachable: " + err.Error(),
+					Remediation: "Check " + name + " base URL, API key, and network connectivity.",
 				}
 			}
 			return health.Result{
-				ID:      "kavita",
-				Name:    "Kavita",
+				ID:      id,
+				Name:    name,
 				Status:  health.StatusOK,
 				Message: "Authentication successful",
 			}

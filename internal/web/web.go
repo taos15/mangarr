@@ -59,6 +59,7 @@ import (
 	"github.com/gavinmcfall/mangarr/internal/filer"
 	"github.com/gavinmcfall/mangarr/internal/health"
 	"github.com/gavinmcfall/mangarr/internal/kavita"
+	"github.com/gavinmcfall/mangarr/internal/komga"
 	"github.com/gavinmcfall/mangarr/internal/model"
 	"github.com/gavinmcfall/mangarr/internal/poller"
 	"github.com/gavinmcfall/mangarr/internal/recyclebin"
@@ -95,6 +96,7 @@ type Store interface {
 	ListBindings() ([]model.Binding, error)
 	ListRules() ([]model.ClassificationRule, error)
 	SaveBindings([]model.Binding) error
+	MarkLibraryChanged(path string) error
 	SaveRules([]model.ClassificationRule) error
 
 	// --- Bulk-download surfaces (Plan A T13) ---
@@ -760,6 +762,9 @@ type settingsPageData struct {
 	KavitaLibraries []kavita.Library
 	// KavitaLibError is set when a library fetch attempt failed; displayed inline.
 	KavitaLibError string
+	// Same as above for Komga.
+	KomgaLibraries []komga.Library
+	KomgaLibError  string
 
 	// --- Library Bindings v2 (Plan B) ---
 	// Bindings carries every persisted Library Binding from the v2 store.
@@ -1615,6 +1620,17 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 			kavitaLibs = libs
 		}
 	}
+	var komgaLibs []komga.Library
+	var komgaLibErr string
+	if settings.KomgaBaseURL != "" && settings.KomgaAPIKey != "" {
+		fetchCtx, fetchCancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer fetchCancel()
+		if libs, err := komga.New(settings.KomgaBaseURL, settings.KomgaAPIKey).ListLibraries(fetchCtx); err != nil {
+			komgaLibErr = err.Error()
+		} else {
+			komgaLibs = libs
+		}
+	}
 
 	// --- Library Bindings v2 (Plan B) ---
 	// Best-effort: a store error renders the card with an empty list and
@@ -1652,6 +1668,8 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 		BrowseStart:             h.browseStart,
 		KavitaLibraries:         kavitaLibs,
 		KavitaLibError:          kavitaLibErr,
+		KomgaLibraries:          komgaLibs,
+		KomgaLibError:           komgaLibErr,
 		Bindings:                bindings,
 		Rules:                   rules,
 		SuwayomiBaseURL:         settings.SuwayomiBaseURL,
@@ -1955,6 +1973,8 @@ func (h *Handler) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	settings.KavitaBaseURL = strings.TrimRight(r.FormValue("kavita_base_url"), "/")
 	settings.KavitaAPIKey = r.FormValue("kavita_api_key")
+	settings.KomgaBaseURL = strings.TrimRight(strings.TrimSpace(r.FormValue("komga_base_url")), "/")
+	settings.KomgaAPIKey = strings.TrimSpace(r.FormValue("komga_api_key"))
 
 	// Plan B Task 8: the v1 root_<type> + kavita_lib_<type> form fields no
 	// longer arrive on the POST — Library Bindings (binding_*) supersede them.
