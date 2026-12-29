@@ -609,7 +609,7 @@ func lastPathComponent(p string) string {
 
 // filerAdapter adapts *filer.Filer to the poller.Filer interface.
 //
-//	poller.Filer:  File(s model.Series, dstRoot string) error
+//	poller.Filer:  File(s model.Series, dstRoot string) ([]filer.PlanEntry, error)
 //	filer.Filer:   File(series string, srcDir string, dstRoot string) error
 //
 // settings is re-read on every call (fresh-per-call, like the scanner and
@@ -655,12 +655,15 @@ func (a *filerAdapter) configured(source string) (filer.Filer, error) {
 	return f, nil
 }
 
-func (a *filerAdapter) File(s model.Series, dstRoot string) error {
+func (a *filerAdapter) File(s model.Series, dstRoot string) ([]filer.PlanEntry, error) {
 	f, err := a.configured(s.SourcePath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return f.File(s.Title, s.SourcePath, dstRoot)
+	var done []filer.PlanEntry
+	f.Done = func(p filer.PlanEntry) { done = append(done, p) }
+	err = f.File(s.Title, s.SourcePath, dstRoot)
+	return done, err
 }
 
 func (a *filerAdapter) Plan(series, srcDir, dstRoot string) ([]filer.PlanEntry, error) {

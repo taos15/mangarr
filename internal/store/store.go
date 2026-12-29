@@ -36,7 +36,10 @@ func Open(path string) (*Store, error) {
 	// it, `REFERENCES … ON DELETE CASCADE` clauses (e.g. on
 	// bulk_job_chapters.job_id → bulk_jobs.id) are documentary-only and the
 	// cascade never fires. Once-per-process; benefits every table with FKs.
-	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)")
+	//
+	// busy_timeout makes a write wait for another connection (metrics, backup,
+	// bulk downloads) instead of failing after a file was already placed.
+	db, err := sql.Open("sqlite", path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)")
 	if err != nil {
 		return nil, err
 	}

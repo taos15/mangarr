@@ -80,7 +80,7 @@ func (p *Poller) refreshReader(reader, title, via string, bindings map[int64]mod
 				err = scan(id)
 				results[id] = err
 				if err != nil {
-					p.recordActivityVia(title, model.ActionError, via, fmt.Sprintf("%s scan library %s: %v", reader, id, err))
+					p.recordActivityVia(title, model.ActionError, via, fmt.Sprintf("%s scan library %s: %v; retried on the next scan", reader, id, err))
 				} else {
 					p.recordActivityVia(title, model.ActionScanTriggered, via, fmt.Sprintf("%s library %s", reader, id))
 				}

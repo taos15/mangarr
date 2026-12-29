@@ -36,6 +36,26 @@ func TestUpsertAndGetSeries(t *testing.T) {
 	}
 }
 
+// A write that meets another connection's lock must wait, not fail.
+func TestWriteWaitsForLock(t *testing.T) {
+	s := newTestStore(t)
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(`DELETE FROM activity`); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(200*time.Millisecond, func() { released <- tx.Commit() })
+	if err := s.AddActivity(model.ActivityEntry{Action: model.ActionFiled}); err != nil {
+		t.Errorf("concurrent write: %v", err)
+	}
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSettingsRoundTrip(t *testing.T) {
 	s := newTestStore(t)
 	want := model.Settings{

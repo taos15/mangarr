@@ -284,6 +284,13 @@ type Filer struct {
 	Scheme       string
 	VolumeScheme string
 	Imports      ImportStore
+	Done         func(PlanEntry) // optional; called for each file placed, repaired or upgraded
+}
+
+func (f *Filer) done(p PlanEntry) {
+	if f.Done != nil {
+		f.Done(p)
+	}
 }
 
 // render picks the scheme for one file and returns the relative destination.
@@ -332,6 +339,7 @@ func (f *Filer) File(series, srcDir, dstRoot string) error {
 				}
 				return fmt.Errorf("upgrade %s: %w", p.DstPath, err)
 			}
+			f.done(p)
 			if err := f.Imports.MarkLibraryChanged(dstRoot); err != nil {
 				return fmt.Errorf("record library change: %w", err)
 			}
@@ -343,6 +351,7 @@ func (f *Filer) File(series, srcDir, dstRoot string) error {
 				}
 				return fmt.Errorf("repair %s: %w", p.SrcPath, err)
 			}
+			f.done(p)
 		case PlanError:
 			return fmt.Errorf("filer: %s", p.Error)
 		case PlanConflict:
@@ -372,6 +381,8 @@ func (f *Filer) File(series, srcDir, dstRoot string) error {
 			if err != nil {
 				return err
 			}
+			p.Mode = actual
+			f.done(p)
 			if f.Imports != nil {
 				dst, err := importInfo(p.DstPath)
 				if err != nil {

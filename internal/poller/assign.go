@@ -68,7 +68,10 @@ func (p *Poller) AssignOne(ctx context.Context, seriesID, bindingID int64, recov
 		p.recordAssignmentError(s, binding, "could not record the recovery destination; no files placed", err)
 		return errors.New("could not start assignment; no files were placed")
 	}
-	err = p.Filer.File(s, binding.LibraryRoot)
+	placed, err := p.Filer.File(s, binding.LibraryRoot)
+	if err == nil || len(placed) > 0 {
+		p.recordFiled(s.Title, classifier.ViaManual, "filed", binding.LibraryRoot, placed)
+	}
 	var conflict *filer.ConflictError
 	status := model.StatusFiled
 	if err != nil {
@@ -88,8 +91,6 @@ func (p *Poller) AssignOne(ctx context.Context, seriesID, bindingID int64, recov
 	}
 	if conflict != nil {
 		p.logConflicts(s.Title, classifier.ViaManual, conflict)
-	} else {
-		p.recordActivityVia(s.Title, model.ActionFiled, classifier.ViaManual, fmt.Sprintf("filed into %s", binding.LibraryRoot))
 	}
 	p.refreshReaders(s.Title, classifier.ViaManual, bindings, binding.LibraryRoot, []string{binding.LibraryRoot})
 	return nil

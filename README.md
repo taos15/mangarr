@@ -28,10 +28,18 @@ docker run --rm -p 8590:8590 \
   -e MANGARR_DOWNLOAD_ROOTS=/media/Downloads \
   -v /path/to/config:/config \
   -v /path/to/media:/media \
-  ghcr.io/gavinmcfall/mangarr:latest
+  ghcr.io/taos15/mangarr:latest
 ```
 
-Then open `http://localhost:8590/settings`, set the per-type library roots and Kavita base URL + API key + library IDs, and click **Save settings**. Two rename schemes are applied per file: the chapter scheme (`{series}`, `{chapter}`) and the volume scheme (`{series}`, `{volume}`, used for files named like `Vol. 001` with no chapter marker); both must file into the same series folder. Files whose destination is already owned by a different file are reported as **conflicts** (Activity page + series status) rather than skipped or overwritten. The first scan runs on startup; subsequent scans run on the configured poll interval (default 15 min). Hit **Rescan now** from the Series or Activity page to trigger a scan on demand.
+`latest` follows `main` and `nightly` follows `dev`. The container runs as `568:568`; to use another owner add for example `--user 99:100`. That user needs write access to `/config`, the download folders and the library folders. Hardlinks need downloads and library under the same mount.
+
+Then open `http://localhost:8590/settings`, add a library binding for each destination folder, optionally enter the Kavita or Komga URL, API key and library IDs, and click **Save settings**. Restart after changing a reader URL or key. Two rename schemes are applied per file: the chapter scheme (`{series}`, `{chapter}`) and the volume scheme (`{series}`, `{volume}`, used for files named like `Vol. 001` with no chapter marker); both must file into the same series folder. Files whose destination is already owned by a different file are reported as **conflicts** (Activity page + series status) rather than skipped or overwritten. The first scan runs on startup; subsequent scans run on the configured poll interval (default 15 min). Hit **Rescan now** from the Series or Activity page to trigger a scan on demand.
+
+## Upgrade and restore
+
+The database is upgraded automatically at startup and must not be used with an older version afterwards. Before upgrading, click **Backup now** in Settings and download the file. It contains your saved credentials.
+
+To restore: stop mangarr, replace `/config/mangarr.db` with the backup, delete `/config/mangarr.db-journal` if it exists, make sure the container user can write to the file, and start mangarr. This restores settings, bindings, choices and import history, not chapters. Chapters filed after the backup stay in the library but are no longer recognized as mangarr's own, so mangarr will not delete them.
 
 ## Why "organizer only"
 

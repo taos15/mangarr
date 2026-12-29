@@ -105,13 +105,18 @@ type recorder struct {
 	errUpsert error
 }
 
-func (r *recorder) File(s model.Series, dstRoot string) error {
+func (r *recorder) File(s model.Series, dstRoot string) ([]filer.PlanEntry, error) {
+	placed := []filer.PlanEntry{{Action: filer.PlanFile, Mode: model.ModeHardlink, SrcPath: "/dl/a.cbz", DstPath: "/lib/a.cbz"}}
+	var conflict *filer.ConflictError
+	if errors.As(r.errFile, &conflict) {
+		return placed, r.errFile
+	}
 	if r.errFile != nil {
-		return r.errFile
+		return nil, r.errFile
 	}
 	r.filed = append(r.filed, s)
 	r.filedDst = append(r.filedDst, dstRoot)
-	return nil
+	return placed, nil
 }
 
 func (r *recorder) ScanLibrary(libID int64) error {
@@ -1109,15 +1114,32 @@ type recordingFiler struct {
 	err error
 }
 
-func (f *recordingFiler) File(s model.Series, dstRoot string) error {
+func (f *recordingFiler) File(s model.Series, dstRoot string) ([]filer.PlanEntry, error) {
 	if f.err != nil {
-		return f.err
+		return nil, f.err
 	}
 	f.fileCalls = append(f.fileCalls, struct {
 		series  model.Series
 		dstRoot string
 	}{s, dstRoot})
-	return nil
+	return nil, nil
+}
+
+// An unchanged series must not add a "filed" row on every pass.
+func TestRunOnceUnchangedSeriesIsNotRecordedAsFiled(t *testing.T) {
+	st, dec := mangaBinding("/lib/Manga", 0)
+	rec := &recorder{}
+	p := &Poller{
+		Scanner:    fakeScanner{out: []model.Series{{Title: "Berserk"}}},
+		Classifier: &fakeClassifier{decision: dec},
+		Filer:      &recordingFiler{}, Unmatched: rec, Activity: rec, Bindings: st,
+	}
+	if err := p.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.activity) != 0 {
+		t.Fatalf("nothing was placed, got activity %+v", rec.activity)
+	}
 }
 
 // TestRefileOneFilesViaResolvedBinding: RefileOne classifies the series,

@@ -421,7 +421,9 @@ func (unmatchedAssignmentClassifier) Classify(context.Context, classifier.ScanIt
 
 type assignmentFilerFunc func(model.Series, string) error
 
-func (fn assignmentFilerFunc) File(s model.Series, root string) error { return fn(s, root) }
+func (fn assignmentFilerFunc) File(s model.Series, root string) ([]filer.PlanEntry, error) {
+	return nil, fn(s, root)
+}
 
 type assignmentWriterFunc struct {
 	*store.Store
