@@ -398,8 +398,23 @@ func TestCategoryUILoginDoesNotExposeGraphQLErrorText(t *testing.T) {
 
 // ----- ListLibraryWithCategories -----
 
-func TestListLibraryWithCategoriesPopulatesCategoryIDsOrdered(t *testing.T) {
+func authenticatedReadFixture(t *testing.T, serve http.HandlerFunc) *Client {
+	t.Helper()
+	auth := BasicAuth{Username: "fixture-user", Password: "fixture-password"}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, ok := r.BasicAuth()
+		if !ok || user != auth.Username || password != auth.Password {
+			handlerErr(t, w, "missing fixture authentication")
+			return
+		}
+		serve(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return New(srv.URL, auth)
+}
+
+func TestListLibraryWithCategoriesPopulatesCategoryIDsOrdered(t *testing.T) {
+	c := authenticatedReadFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/graphql" {
 			handlerErr(t, w, "want /api/graphql, got %s", r.URL.Path)
 			return
@@ -419,10 +434,7 @@ func TestListLibraryWithCategoriesPopulatesCategoryIDsOrdered(t *testing.T) {
 				Categories: gqlCategoryConn{Nodes: nil},
 			},
 		}))
-	}))
-	defer srv.Close()
-
-	c := New(srv.URL, NoAuth{})
+	})
 	mangas, err := c.ListLibraryWithCategories(context.Background())
 	if err != nil {
 		t.Fatalf("ListLibrary: %v", err)
@@ -465,7 +477,7 @@ func TestListLibraryWithCategoriesSurfacesGraphQLErrors(t *testing.T) {
 // ----- ListChapters -----
 
 func TestListChaptersForManga(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := authenticatedReadFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/graphql" {
 			handlerErr(t, w, "want /api/graphql, got %s", r.URL.Path)
 			return
@@ -480,10 +492,7 @@ func TestListChaptersForManga(t *testing.T) {
 			{"id":101,"name":"Chapter 2","chapterNumber":2,"isDownloaded":false,"sourceOrder":2},
 			{"id":102,"name":"Chapter 3","chapterNumber":3,"isDownloaded":false,"sourceOrder":3}
 		]}}}`)
-	}))
-	defer srv.Close()
-
-	c := New(srv.URL, NoAuth{})
+	})
 	chapters, err := c.ListChapters(context.Background(), 42)
 	if err != nil {
 		t.Fatalf("ListChapters: %v", err)
@@ -550,6 +559,28 @@ func TestSanitiseSegmentPreservesValidNames(t *testing.T) {
 
 // ----- EnqueueChapterDownloads -----
 
+func TestEnqueueChapterDownloadsRejectsGraphQLErrors(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		user, password, ok := r.BasicAuth()
+		if r.Method != http.MethodPost || r.URL.Path != "/api/graphql" || !ok || user != "fixture-user" || password != "fixture-secret" {
+			handlerErr(t, w, "expected authenticated GraphQL POST")
+			return
+		}
+		io.WriteString(w, `{"data":{"enqueueChapterDownloads":{"clientMutationId":null}},"errors":[{"message":"fixture-secret"}]}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, BasicAuth{Username: "fixture-user", Password: "fixture-secret"})
+	err := c.EnqueueChapterDownloads(context.Background(), []int64{100})
+	if err == nil || !strings.Contains(err.Error(), "GraphQL mutation failed") || strings.Contains(err.Error(), "fixture-secret") {
+		t.Errorf("want a safe GraphQL mutation error, got %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("want one mutation request, got %d", got)
+	}
+}
+
 func TestEnqueueChapterDownloads(t *testing.T) {
 	var capturedBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -586,6 +617,75 @@ func TestEnqueueChapterDownloadsEmptyIsNoOp(t *testing.T) {
 	}
 }
 
+func TestEnqueueChapterDownloadsValidatesResult(t *testing.T) {
+	for _, tc := range []struct{ name, body, errorText string }{
+		{"string ID", `{"data":{"enqueueChapterDownloads":{"clientMutationId":"confirmation"}}}`, ""},
+		{"error only", `{"errors":[{"message":"fixture-secret"}]}`, "GraphQL mutation failed"},
+		{"empty errors", `{"data":{"enqueueChapterDownloads":{"clientMutationId":null}},"errors":[]}`, "invalid GraphQL response"},
+		{"null errors", `{"data":{"enqueueChapterDownloads":{"clientMutationId":null}},"errors":null}`, "invalid GraphQL response"},
+		{"no data", `{}`, "missing GraphQL mutation result"},
+		{"null payload", `{"data":{"enqueueChapterDownloads":null}}`, "missing GraphQL mutation result"},
+		{"missing ID", `{"data":{"enqueueChapterDownloads":{}}}`, "missing GraphQL mutation result"},
+		{"invalid ID", `{"data":{"enqueueChapterDownloads":{"clientMutationId":4}}}`, "invalid GraphQL mutation result"},
+		{"malformed body", `{"data":`, "invalid GraphQL response"},
+		{"trailing data", `{"data":{"enqueueChapterDownloads":{"clientMutationId":null}}} {}`, "invalid GraphQL response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			err := New(srv.URL, NoAuth{}).EnqueueChapterDownloads(context.Background(), []int64{100})
+			if tc.errorText == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.errorText) || strings.Contains(err.Error(), "fixture-secret") {
+				t.Fatalf("want safe error %q, got %v", tc.errorText, err)
+			}
+		})
+	}
+}
+
+func TestEnqueueChapterDownloadsPreservesHTTPHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		code      int
+		wantCalls int32
+		wantErr   error
+	}{
+		{"reauthenticate once", http.StatusUnauthorized, 2, nil},
+		{"rate limited without retry", http.StatusTooManyRequests, 1, ErrHTTP429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logins, mutations atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), "login(input") {
+					n := logins.Add(1)
+					io.WriteString(w, `{"data":{"login":{"accessToken":"jwt-`+strconv.Itoa(int(n))+`","refreshToken":"r"}}}`)
+					return
+				}
+				n := mutations.Add(1)
+				if !strings.Contains(string(body), `"ids":[100]`) || r.Header.Get("Authorization") != "Bearer jwt-"+strconv.Itoa(int(n)) {
+					handlerErr(t, w, "mutation %d did not carry the IDs and current session", n)
+					return
+				}
+				if n == 1 {
+					w.WriteHeader(tc.code)
+					return
+				}
+				io.WriteString(w, `{"data":{"enqueueChapterDownloads":{"clientMutationId":null}}}`)
+			}))
+			defer srv.Close()
+			err := New(srv.URL, &UILoginAuth{Username: "u", Password: "p"}).EnqueueChapterDownloads(context.Background(), []int64{100})
+			if !errors.Is(err, tc.wantErr) || mutations.Load() != tc.wantCalls || logins.Load() != tc.wantCalls {
+				t.Fatalf("got error %v, %d mutations, %d logins; want %v, %d calls each", err, mutations.Load(), logins.Load(), tc.wantErr, tc.wantCalls)
+			}
+		})
+	}
+}
+
 // ----- downloadStatus / InFlightCountForSource / 429 -----
 
 func TestGetDownloadStatusGroupsBySource(t *testing.T) {
@@ -593,7 +693,7 @@ func TestGetDownloadStatusGroupsBySource(t *testing.T) {
 	// DOWNLOADING, all in-flight) + 1 on source "99" (DOWNLOADING).
 	// InFlightCountForSource must count by source AND in-flight state,
 	// and must return 0 for a source not present in the queue.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := authenticatedReadFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/graphql" {
 			handlerErr(t, w, "want /api/graphql, got %s", r.URL.Path)
 			return
@@ -612,10 +712,7 @@ func TestGetDownloadStatusGroupsBySource(t *testing.T) {
 				}
 			}
 		}`)
-	}))
-	defer srv.Close()
-
-	c := New(srv.URL, NoAuth{})
+	})
 	ctx := context.Background()
 
 	if got, err := c.InFlightCountForSource(ctx, "42"); err != nil || got != 3 {
@@ -679,7 +776,7 @@ func TestSuwayomiHTTP429ReturnsTypedError(t *testing.T) {
 // signal: pageCount==0, isDownloaded==false, queue entry matches the
 // requested chapterID with state=ERROR and tries=3.
 func TestGetChapterMetaHappyPathInQueueError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	c := authenticatedReadFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/graphql" {
 			handlerErr(t, w, "want /api/graphql, got %s", r.URL.Path)
 			return
@@ -699,10 +796,7 @@ func TestGetChapterMetaHappyPathInQueueError(t *testing.T) {
 				}
 			}
 		}`)
-	}))
-	defer srv.Close()
-
-	c := New(srv.URL, NoAuth{})
+	})
 	meta, err := c.GetChapterMeta(context.Background(), 3185)
 	if err != nil {
 		t.Fatalf("GetChapterMeta: %v", err)

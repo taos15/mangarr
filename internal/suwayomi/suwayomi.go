@@ -383,12 +383,7 @@ func (c *Client) ListCategories(ctx context.Context) ([]Category, error) {
 		Errors []json.RawMessage `json:"errors"`
 	}
 	if err := c.doRequest(ctx, http.MethodPost, graphQLPath, body, func(dec *json.Decoder) error {
-		if err := dec.Decode(&response); err != nil {
-			return errors.New("invalid GraphQL response")
-		}
-		// A successful first decode alone does not rule out trailing garbage.
-		var extra json.RawMessage
-		if err := dec.Decode(&extra); err != io.EOF {
+		if !decodeCompleteJSON(dec, &response) {
 			return errors.New("invalid GraphQL response")
 		}
 		return nil
@@ -582,14 +577,10 @@ func (c *Client) ListChapters(ctx context.Context, mangaID int64) ([]Chapter, er
 }
 
 // EnqueueChapterDownloads adds the given chapter IDs to Suwayomi's
-// download queue. Idempotent on the Suwayomi side — a re-enqueue of an
-// already-queued chapter is a no-op, which is what makes the
-// orchestrator's boot-recovery sweep (state='fed' → 'pending' → re-feed)
-// safe across pod restarts.
+// download queue. A successful response acknowledges the mutation; it does
+// not prove that every requested chapter has entered the queue.
 //
-// An empty ids slice is a no-op (no network call). The mutation is
-// fire-and-forget from mangarr's perspective; we don't introspect the
-// clientMutationId in the response.
+// An empty ids slice is a no-op (no network call).
 func (c *Client) EnqueueChapterDownloads(ctx context.Context, chapterIDs []int64) error {
 	if len(chapterIDs) == 0 {
 		return nil
@@ -606,10 +597,35 @@ func (c *Client) EnqueueChapterDownloads(ctx context.Context, chapterIDs []int64
 	if err != nil {
 		return fmt.Errorf("suwayomi enqueue marshal: %w", err)
 	}
-	if _, err := c.doGraphQL(ctx, body); err != nil {
-		return err
-	}
-	return nil
+	return c.doRequest(ctx, http.MethodPost, graphQLPath, body, func(dec *json.Decoder) error {
+		var response struct {
+			Data struct {
+				Enqueue *struct {
+					ClientMutationID json.RawMessage `json:"clientMutationId"`
+				} `json:"enqueueChapterDownloads"`
+			} `json:"data"`
+			Errors json.RawMessage `json:"errors"`
+		}
+		if !decodeCompleteJSON(dec, &response) {
+			return errors.New("invalid GraphQL response")
+		}
+		if response.Errors != nil {
+			var graphqlErrors []json.RawMessage
+			if err := json.Unmarshal(response.Errors, &graphqlErrors); err != nil || len(graphqlErrors) == 0 {
+				return errors.New("invalid GraphQL response")
+			}
+			return errors.New("GraphQL mutation failed")
+		}
+		if response.Data.Enqueue == nil || len(response.Data.Enqueue.ClientMutationID) == 0 {
+			return errors.New("missing GraphQL mutation result")
+		}
+		// A selected nullable String must be present, but JSON null is valid.
+		var id *string
+		if err := json.Unmarshal(response.Data.Enqueue.ClientMutationID, &id); err != nil {
+			return errors.New("invalid GraphQL mutation result")
+		}
+		return nil
+	})
 }
 
 // DownloadQueueEntry is one row in Suwayomi's download queue, as
@@ -822,7 +838,7 @@ const graphQLPath = "/api/graphql"
 // per-query struct shapes without leaking concrete types into this
 // helper. It is used by
 // ListLibraryWithCategories, ListChapters, and the bulk-download
-// EnqueueChapterDownloads / GetDownloadStatus methods.
+// GetDownloadStatus method and chapter metadata query.
 func (c *Client) doGraphQL(ctx context.Context, body []byte) ([]byte, error) {
 	var raw json.RawMessage
 	if err := c.doRequest(ctx, http.MethodPost, graphQLPath, body, func(dec *json.Decoder) error {
@@ -831,6 +847,15 @@ func (c *Client) doGraphQL(ctx context.Context, body []byte) ([]byte, error) {
 		return nil, err
 	}
 	return []byte(raw), nil
+}
+
+// decodeCompleteJSON requires exactly one JSON document, allowing whitespace.
+func decodeCompleteJSON(dec *json.Decoder, out any) bool {
+	if err := dec.Decode(out); err != nil {
+		return false
+	}
+	var extra json.RawMessage
+	return dec.Decode(&extra) == io.EOF
 }
 
 // deriveDownloadDir matches Suwayomi's default downloads layout:
