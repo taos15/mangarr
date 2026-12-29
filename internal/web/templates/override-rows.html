@@ -6,7 +6,7 @@
   <div class="settings-row override-row" data-idx="{{.Index}}">
     <div class="settings-input-wrap">
       <select name="override_category_{{.Index}}">
-        <option value="0">(select category)</option>
+        <option value="">(select category)</option>
         {{if not .CatKnown}}<option value="{{.CatID}}" selected>{{.CatName}}</option>{{end}}
         {{$saved := .CatID}}
         {{range $cats}}<option value="{{.ID}}"{{if eq .ID $saved}} selected{{end}}>{{.Name}}</option>{{end}}
@@ -36,7 +36,7 @@
   <div class="settings-row override-row" data-idx="__IDX__">
     <div class="settings-input-wrap">
       <select name="override_category___IDX__">
-        <option value="0">(select category)</option>
+        <option value="">(select category)</option>
         {{range $cats}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
       </select>
     </div>

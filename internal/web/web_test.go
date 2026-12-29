@@ -2244,6 +2244,7 @@ func newPreviewHandler() *Handler {
 				Classified: model.TypeManga,
 				DstRoot:    "/lib/Manga",
 				Status:     "matched",
+				Reason:     "path-rule:1",
 				ChapterPlans: []filer.PlanEntry{
 					{SrcPath: "/dl/Berserk/Ch.001.cbz", DstPath: "/lib/Manga/Berserk/Berserk - Ch.001.cbz", Action: filer.PlanFile},
 					{SrcPath: "/dl/Berserk/Ch.002.cbz", DstPath: "/lib/Manga/Berserk/Berserk - Ch.002.cbz", Action: filer.PlanSkip},
@@ -2285,6 +2286,11 @@ func TestPreviewPageReturns200(t *testing.T) {
 	if !strings.Contains(body, "Berserk") {
 		t.Fatalf("'Berserk' not in preview page body")
 	}
+	_, matchedTable, _ := strings.Cut(body, "Will file")
+	matchedTable, _, _ = strings.Cut(matchedTable, "</table>")
+	if !strings.Contains(matchedTable, "<th>Reason</th>") || !strings.Contains(matchedTable, `>path-rule:1</td>`) {
+		t.Error("matched Preview table is missing its routing reason")
+	}
 	if !strings.Contains(body, "Unknown Series") {
 		t.Fatalf("'Unknown Series' not in preview page body")
 	}
@@ -2320,6 +2326,9 @@ func TestAPIPreviewReturnsJSON(t *testing.T) {
 	}
 	if berserk == nil {
 		t.Fatal("Berserk entry missing from /api/preview response")
+	}
+	if berserk.Reason != "path-rule:1" {
+		t.Errorf("Berserk: want reason path-rule:1, got %q", berserk.Reason)
 	}
 	if len(berserk.ChapterPlans) != 2 {
 		t.Fatalf("Berserk: want 2 chapter plans, got %d", len(berserk.ChapterPlans))

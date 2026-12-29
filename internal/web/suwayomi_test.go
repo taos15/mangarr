@@ -272,7 +272,7 @@ func TestSaveSettingsPersistsOverrideRows(t *testing.T) {
 		"override_binding_0":  {"2"},
 		"override_category_1": {"7"},
 		"override_binding_1":  {"1"},
-		"override_category_2": {"0"}, // dropped: empty category
+		"override_category_2": {""}, // dropped: empty category
 		"override_binding_2":  {"3"},
 		"override_category_3": {"9"},
 		"override_binding_3":  {"0"}, // dropped: empty binding
@@ -621,8 +621,12 @@ func TestParseSuwayomiOverrides(t *testing.T) {
 		"override_binding_0":    {"100"},
 		"override_category_1":   {"7"},
 		"override_binding_1":    {"200"},
-		"override_category_99":  {"0"}, // dropped
+		"override_category_99":  {"0"}, // valid Suwayomi Default category
 		"override_binding_99":   {"300"},
+		"override_category_97":  {""}, // dropped: empty category
+		"override_binding_97":   {"500"},
+		"override_category_98":  {"-1"}, // dropped: invalid category
+		"override_binding_98":   {"500"},
 		"override_category_100": {"50"},
 		"override_binding_100":  {"0"}, // dropped
 		"override_category_xyz": {"60"},
@@ -630,7 +634,7 @@ func TestParseSuwayomiOverrides(t *testing.T) {
 		"unrelated_field":       {"ignored"},
 	}
 	got := parseSuwayomiOverrides(form)
-	want := map[int64]int64{5: 100, 7: 200, 60: 400}
+	want := map[int64]int64{0: 300, 5: 100, 7: 200, 60: 400}
 	if len(got) != len(want) {
 		t.Fatalf("want %d entries, got %d: %+v", len(want), len(got), got)
 	}

@@ -46,7 +46,7 @@ func (m *migrationMetadata) Lookup(context.Context, string) (anilist.Result, err
 }
 
 func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
-	srv := suwayomiStubServer(t, []map[string]any{{"id": 5, "name": "Download category", "order": 1}}, 0)
+	srv := suwayomiStubServer(t, []map[string]any{{"id": 0, "name": "Default", "order": 0}}, 0)
 	defer srv.Close()
 
 	db := filepath.Join(t.TempDir(), "mangarr.db")
@@ -105,7 +105,7 @@ func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
 	form.Set("rule_path_new1", manual)
 	form.Set("rule_binding_new1", fmt.Sprint(id))
 	form.Set("default_binding_id", fmt.Sprint(id))
-	form.Set("override_category_0", "5")
+	form.Set("override_category_0", "0")
 	form.Set("override_binding_0", fmt.Sprint(id))
 	save(form)
 
@@ -113,10 +113,13 @@ func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
 		t.Helper()
 		for _, path := range []string{"/settings", "/api/suwayomi/categories/fragment"} {
 			body := get(path)
-			for _, want := range []string{`name="override_binding_0"`, `<option value="5" selected>Download category</option>`, fmt.Sprintf(`<option value="%d" selected>Shared comics</option>`, id), `+ Add override`} {
+			for _, want := range []string{`name="override_binding_0"`, `<option value="0" selected>Default</option>`, fmt.Sprintf(`<option value="%d" selected>Shared comics</option>`, id), `+ Add override`} {
 				if !strings.Contains(body, want) {
 					t.Errorf("%s does not render %q", path, want)
 				}
+			}
+			if got := strings.Count(body, `<option value="">(select category)</option>`); got != 2 {
+				t.Errorf("%s: want a blank placeholder in the saved and new rows, got %d", path, got)
 			}
 			if strings.Contains(body, "Configure AniList Classification") || strings.Contains(body, "No rules configured.") || strings.Contains(body, "No bindings configured.") || strings.Contains(body, ">unmapped<") {
 				t.Errorf("%s renders stale empty or legacy routing state", path)
@@ -149,7 +152,7 @@ func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
 	save(form)
 	assertRendered()
 	settings, err = st.GetSettings()
-	if err != nil || settings.FileMode != model.ModeHardlink || settings.DefaultBindingID == nil || *settings.DefaultBindingID != id || settings.SuwayomiCategoryBindings[5] != id || settings.SuwayomiCategoryOverrides[5] != 42 {
+	if err != nil || settings.FileMode != model.ModeHardlink || settings.DefaultBindingID == nil || *settings.DefaultBindingID != id || settings.SuwayomiCategoryBindings[0] != id || settings.SuwayomiCategoryOverrides[5] != 42 {
 		t.Fatalf("reopened settings lost routing references or rollback data: %+v, %v", settings, err)
 	}
 	bindings, err = st.ListBindings()
@@ -157,7 +160,7 @@ func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
 		t.Fatalf("reopened binding changed: %+v, %v", bindings, err)
 	}
 	metadata := &migrationMetadata{}
-	c := classifier.New(metadata, migrationCategories{downloaded: {CategoryIDs: []int64{5}}}, st)
+	c := classifier.New(metadata, migrationCategories{downloaded: {CategoryIDs: []int64{0}}}, st)
 	for _, tc := range []struct{ path, via string }{
 		{manual, classifier.ViaPathRulePrefix}, {downloaded, classifier.ViaSuwayomiOverridePrefix},
 		{t.TempDir(), classifier.ViaDefaultBinding},
@@ -178,6 +181,13 @@ func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
 	for _, entry := range preview {
 		if entry.Status != "matched" || entry.DstRoot != target || entry.BindingName != "Shared comics" {
 			t.Errorf("unexpected preview result: %+v", entry)
+		}
+		want := fmt.Sprintf("%s%d", classifier.ViaPathRulePrefix, rules[0].ID)
+		if entry.SourcePath == downloaded {
+			want = classifier.ViaSuwayomiOverridePrefix + "0"
+		}
+		if entry.Reason != want {
+			t.Errorf("preview reason for %s: got %q, want %q", entry.Source, entry.Reason, want)
 		}
 	}
 	if metadata.calls != 1 {
