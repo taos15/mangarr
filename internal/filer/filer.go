@@ -1,6 +1,7 @@
 package filer
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -8,10 +9,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/gavinmcfall/mangarr/internal/model"
-	"github.com/gavinmcfall/mangarr/internal/recyclebin"
 )
 
 // Substitution tokens recognised by the two rename schemes. A chapter scheme
@@ -212,6 +211,7 @@ type PlannedAction string
 const (
 	PlanFile     PlannedAction = "file"     // would create dst (hardlink/move/copy)
 	PlanSkip     PlannedAction = "skip"     // dst already exists, idempotent skip
+	PlanRepair   PlannedAction = "repair"   // would restore or finalize a managed hardlink
 	PlanConflict PlannedAction = "conflict" // dst is claimed by a DIFFERENT source file; nothing written
 	PlanError    PlannedAction = "error"    // would error (path traversal, etc.)
 )
@@ -223,10 +223,13 @@ type PlanEntry struct {
 	Mode    model.FileMode
 	Action  PlannedAction
 	Error   string // populated when Action == PlanError or PlanConflict
+	Note    string `json:",omitempty"`
 
 	// claimedBy is the file that owns DstPath when Action == PlanConflict:
 	// an earlier source file in the same walk, or the existing library file.
-	claimedBy string
+	claimedBy   string
+	repair      *Import
+	importTitle string
 }
 
 // Conflict records one source file that could not be filed because its
@@ -235,6 +238,7 @@ type Conflict struct {
 	Src       string // the source file that lost
 	Dst       string // the destination both files render to
 	ClaimedBy string // the source file (same walk) or existing library file that owns Dst
+	Reason    string
 }
 
 // ConflictError is returned by File when at least one file in the walk was a
@@ -248,10 +252,13 @@ type ConflictError struct {
 func (e *ConflictError) Error() string {
 	if len(e.Conflicts) == 1 {
 		c := e.Conflicts[0]
+		if c.Reason != "" {
+			return fmt.Sprintf("filer: %s: %s", filepath.Base(c.Src), c.Reason)
+		}
 		return fmt.Sprintf("filer: %s conflicts with %s (both render to %s)",
 			filepath.Base(c.Src), filepath.Base(c.ClaimedBy), filepath.Base(c.Dst))
 	}
-	return fmt.Sprintf("filer: %d files conflict with other files rendering to the same destination", len(e.Conflicts))
+	return fmt.Sprintf("filer: %d file conflicts", len(e.Conflicts))
 }
 
 // Filer places .cbz files from a source directory into a destination library
@@ -260,16 +267,11 @@ func (e *ConflictError) Error() string {
 // Scheme is the chapter scheme (required). VolumeScheme is applied to files
 // IsVolumeFile recognises; when it is empty those files fall back to Scheme
 // (the pre-volume behaviour).
-//
-// RecycleBin is optional (nil-safe). When non-nil and move-mode encounters a
-// destination that already exists, the existing file is sent to the bin
-// before the rename is retried. If RecycleBin is nil, the original rename
-// error is returned unchanged.
 type Filer struct {
 	Mode         model.FileMode
 	Scheme       string
 	VolumeScheme string
-	RecycleBin   *recyclebin.Bin
+	Imports      ImportStore
 }
 
 // render picks the scheme for one file and returns the relative destination.
@@ -299,16 +301,50 @@ func (f *Filer) File(series, srcDir, dstRoot string) error {
 	var conflicts []Conflict
 	for _, p := range plans {
 		switch p.Action {
+		case PlanRepair:
+			if err := f.repairImport(filepath.Clean(srcDir), filepath.Clean(dstRoot), p); err != nil {
+				if errors.Is(err, errRepairDeferred) {
+					conflicts = append(conflicts, Conflict{Src: p.SrcPath, Dst: p.DstPath, ClaimedBy: p.DstPath, Reason: err.Error()})
+					continue
+				}
+				return fmt.Errorf("repair %s: %w", p.SrcPath, err)
+			}
 		case PlanError:
 			return fmt.Errorf("filer: %s", p.Error)
 		case PlanConflict:
-			conflicts = append(conflicts, Conflict{Src: p.SrcPath, Dst: p.DstPath, ClaimedBy: p.claimedBy})
+			conflicts = append(conflicts, Conflict{Src: p.SrcPath, Dst: p.DstPath, ClaimedBy: p.claimedBy, Reason: p.Error})
 		case PlanFile:
 			if err := os.MkdirAll(filepath.Dir(p.DstPath), 0o755); err != nil {
 				return err
 			}
-			if err := f.place(p.SrcPath, p.DstPath); err != nil {
+			if !insideRoot(dstRoot, p.DstPath) {
+				return fmt.Errorf("destination escapes library root: %s", p.DstPath)
+			}
+			src, err := importInfo(p.SrcPath)
+			if err != nil {
 				return err
+			}
+			actual, err := f.place(p.SrcPath, p.DstPath)
+			if errors.Is(err, os.ErrExist) {
+				conflicts = append(conflicts, Conflict{Src: p.SrcPath, Dst: p.DstPath, ClaimedBy: p.DstPath,
+					Reason: "destination appeared after planning"})
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if f.Imports != nil {
+				dst, err := importInfo(p.DstPath)
+				if err != nil {
+					return err
+				}
+				if (actual == model.ModeHardlink || actual == model.ModeMove) && !os.SameFile(src, dst) {
+					return fmt.Errorf("placed path changed before recording import: %s", p.DstPath)
+				}
+				record := Import{Source: p.SrcPath, Destination: p.DstPath, Title: p.importTitle, Mode: actual, Before: identity(src), After: identity(dst)}
+				if err := f.Imports.SaveImport(filepath.Clean(srcDir), filepath.Clean(dstRoot), record); err != nil {
+					return fmt.Errorf("file placed but import record failed: %w", err)
+				}
 			}
 		}
 	}
@@ -337,6 +373,23 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 	}
 
 	cleanRoot := filepath.Clean(dstRoot) + string(os.PathSeparator)
+	known := map[string]Import{}
+	owners := map[string]string{}
+	var placedTitle string
+	var imports []Import
+	if f.Imports != nil {
+		imports, err = f.Imports.ListImports(filepath.Clean(srcDir), filepath.Clean(dstRoot))
+		if err != nil {
+			return nil, fmt.Errorf("load file imports: %w", err)
+		}
+		for _, record := range imports {
+			known[record.Source] = record
+			owners[record.Destination] = record.Source
+			if placedTitle == "" {
+				placedTitle = record.Title
+			}
+		}
+	}
 	claimed := map[string]string{} // dst → src that claimed it first in this walk
 
 	var plans []PlanEntry
@@ -345,7 +398,15 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 			continue
 		}
 		src := filepath.Join(srcDir, e.Name())
-		dst := filepath.Join(dstRoot, f.render(series, e.Name()))
+		title := series
+		if placedTitle != "" {
+			title = placedTitle
+		}
+		dst := filepath.Join(dstRoot, f.render(title, e.Name()))
+		record, managed := known[src]
+		if managed {
+			dst = record.Destination
+		}
 
 		// Security: the series title comes from untrusted ComicInfo.xml.
 		// filepath.Join cleans embedded "../" segments, so a crafted title
@@ -361,6 +422,11 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 			continue
 		}
 
+		if owner := owners[dst]; owner != "" && owner != src {
+			plans = append(plans, PlanEntry{SrcPath: src, DstPath: dst, Mode: mode, Action: PlanConflict,
+				Error: "destination belongs to another recorded import", claimedBy: owner})
+			continue
+		}
 		// Conflict: another file in this walk already owns dst.
 		if prev, ok := claimed[dst]; ok {
 			plans = append(plans, PlanEntry{
@@ -371,113 +437,131 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 			continue
 		}
 		claimed[dst] = src
+		if managed {
+			p := PlanEntry{SrcPath: src, DstPath: dst, importTitle: record.Title}
+			srcInfo, srcErr := importInfo(src)
+			dstInfo, dstErr := importInfo(dst)
+			if srcErr != nil {
+				srcInfo = nil
+			}
+			if dstErr != nil || !insideRoot(dstRoot, dst) {
+				dstInfo = nil
+			}
+			if os.IsNotExist(dstErr) && srcInfo != nil && record.Recovery == "" && record.Before != "" && identity(srcInfo) == record.Before && record.Mode != model.ModeMove {
+				p.Mode, p.Action = mode, PlanFile
+			} else {
+				inspectImport(&p, record, srcInfo, dstInfo)
+			}
+			plans = append(plans, p)
+			continue
+		}
 
 		// Destination already exists: idempotent skip, unless (hardlink
 		// mode) it is provably a different file on the same device.
 		if dstInfo, err := os.Stat(dst); err == nil {
 			action := PlanSkip
+			note := "legacy candidate: existing destination has no import record"
 			errText := ""
 			if mode == model.ModeHardlink {
 				if srcInfo, serr := os.Stat(src); serr == nil && !os.SameFile(srcInfo, dstInfo) && sameDevice(srcInfo, dstInfo) {
 					action = PlanConflict
-					errText = fmt.Sprintf("%s already exists and is not a hardlink of %s", filepath.Base(dst), e.Name())
+					errText = fmt.Sprintf("legacy conflict: %s already exists and is not a hardlink of %s", filepath.Base(dst), e.Name())
+					note = ""
 				}
 			}
 			plans = append(plans, PlanEntry{
 				SrcPath: src, DstPath: dst, Mode: mode, Action: action,
 				Error:     errText,
+				Note:      note,
 				claimedBy: dst,
 			})
 			continue
 		}
+		if f.Imports != nil {
+			owner, err := f.Imports.ImportOwner(dst)
+			if err != nil {
+				return nil, err
+			}
+			if owner != "" {
+				plans = append(plans, PlanEntry{SrcPath: src, DstPath: dst, Mode: mode, Action: PlanConflict,
+					Error: "destination belongs to another recorded import", claimedBy: owner})
+				continue
+			}
+		}
 
 		plans = append(plans, PlanEntry{
-			SrcPath: src,
-			DstPath: dst,
-			Mode:    mode,
-			Action:  PlanFile,
+			SrcPath:     src,
+			DstPath:     dst,
+			Mode:        mode,
+			Action:      PlanFile,
+			importTitle: title,
 		})
+	}
+	for _, record := range imports {
+		if record.Mode == model.ModeMove {
+			continue // an absent source is the expected result of a move
+		}
+		if _, err := os.Lstat(record.Source); os.IsNotExist(err) {
+			if !strings.HasPrefix(filepath.Clean(record.Destination)+string(os.PathSeparator), cleanRoot) {
+				continue
+			}
+			plans = append(plans, PlanEntry{SrcPath: record.Source, Mode: record.Mode, DstPath: record.Destination,
+				Action: PlanConflict, Error: "managed source is missing; library file was not modified", claimedBy: record.Destination})
+		}
 	}
 	return plans, nil
 }
 
 // place performs the actual file operation for a single file.
 //
-// Hardlink mode: attempts os.Link; if it fails for any reason (including
-// cross-device / EXDEV on Linux), falls back to a byte-copy and logs a
-// warning so the operator knows a hardlink was not possible.
+// Hardlink mode falls back to copying on link failures other than a collision.
 //
-// Move mode: os.Rename. If the rename fails because the destination already
-// exists and RecycleBin is non-nil, the existing destination is sent to the
-// bin and the rename is retried once. If RecycleBin is nil, the original
-// rename error is returned. Cross-device moves are handled by the OS on most
-// platforms, but will fail on Linux across mount points — the caller is
-// responsible for ensuring move-mode is only configured within a single FS.
-//
-// Copy mode: always does a byte-copy.
-func (f *Filer) place(src, dst string) error {
+// Move and copy modes also refuse to overwrite a destination created after Plan.
+func (f *Filer) place(src, dst string) (model.FileMode, error) {
 	switch f.Mode {
 	case model.ModeMove:
-		err := os.Rename(src, dst)
-		if err == nil {
-			return nil
-		}
-		// If dst already exists and we have a recycle bin, send the old dst to
-		// the bin and retry. This path is currently unreachable in normal
-		// operation (Plan's idempotent skip prevents it) but makes the failure
-		// mode safe if any future change removes the skip.
-		if _, statErr := os.Stat(dst); statErr == nil && f.RecycleBin != nil {
-			if _, binErr := f.RecycleBin.Send(dst, time.Now()); binErr != nil {
-				log.Printf("filer: recyclebin send %s failed (%v); returning original rename error", dst, binErr)
-				return err
-			}
-			return os.Rename(src, dst)
-		}
-		return err
+		return model.ModeMove, moveExclusive(src, dst)
 	case model.ModeCopy:
-		return copyFile(src, dst)
+		return model.ModeCopy, copyFile(src, dst)
 	default: // ModeHardlink (and any unrecognised value)
 		if err := os.Link(src, dst); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return model.ModeHardlink, err
+			}
 			// Cross-device link (syscall.EXDEV) or any other link failure:
 			// fall back to copy and surface a warning so the operator knows.
 			log.Printf("filer: hardlink %s → %s failed (%v); falling back to copy", src, dst, err)
 			// If the copy also fails, return the copy error (original link
 			// error is already logged above).
-			return copyFile(src, dst)
+			return model.ModeCopy, copyFile(src, dst)
 		}
-		return nil
+		return model.ModeHardlink, nil
 	}
 }
 
-// copyFile copies src to dst. It uses a named return (err) so the cleanup
-// closure observes failures from BOTH io.Copy and out.Close(): if the copy
-// or the final flush/close fails, the incomplete destination is removed so
-// that idempotency still holds on the next run (a half-written .cbz must not
-// be mistaken for "already filed" via the os.Stat skip in Plan).
-//
-// It writes to dst directly (no temp+rename) since the idempotency check in
-// Plan ensures dst does not exist yet.
-func copyFile(src, dst string) (err error) {
+// Publish only a complete copy, without replacing a competing destination.
+func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close() // source is closed regardless of outcome
 
-	out, err := os.Create(dst)
+	tmp, err := os.MkdirTemp(filepath.Dir(dst), ".mangarr-copy-")
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err != nil {
-			_ = os.Remove(dst)
-		}
-	}()
-
-	if _, err = io.Copy(out, in); err != nil {
+	staged := filepath.Join(tmp, "copy")
+	defer os.Remove(tmp)
+	defer os.Remove(staged)
+	out, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
 		return err
 	}
-	// Assign to the named return so a Close failure triggers cleanup above.
-	err = out.Close()
-	return err
+	_, err = io.Copy(out, in)
+	closeErr := out.Close()
+	if err := errors.Join(err, closeErr); err != nil {
+		return err
+	}
+	return publishCopy(staged, dst)
 }

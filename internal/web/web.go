@@ -706,6 +706,7 @@ type previewRow struct {
 	Note         string
 	ChapterCount int
 	FileSummary  string // e.g. "3 file, 5 skip"
+	FileNotes    []string
 }
 
 // diskPathEntry is a labelled path within a filesystem group.
@@ -915,13 +916,20 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 			Note:       e.Note,
 		}
 		// Count chapters from chapter plans.
-		var nFile, nSkip int
+		var nFile, nSkip, nRepair int
 		for _, p := range e.ChapterPlans {
+			if p.Error != "" {
+				row.FileNotes = append(row.FileNotes, filepath.Base(p.SrcPath)+": "+p.Error)
+			} else if p.Note != "" {
+				row.FileNotes = append(row.FileNotes, filepath.Base(p.SrcPath)+": "+p.Note)
+			}
 			switch p.Action {
-			case "file":
+			case filer.PlanFile:
 				nFile++
-			case "skip":
+			case filer.PlanSkip:
 				nSkip++
+			case filer.PlanRepair:
+				nRepair++
 			}
 		}
 		// ChapterCount: prefer the scanner's on-disk count so unmatched
@@ -933,7 +941,7 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 			row.ChapterCount = len(e.ChapterPlans)
 		}
 		if len(e.ChapterPlans) > 0 {
-			row.FileSummary = buildFileSummary(nFile, nSkip, len(e.ChapterPlans)-nFile-nSkip)
+			row.FileSummary = buildFileSummary(nFile, nSkip, nRepair, len(e.ChapterPlans)-nFile-nSkip-nRepair)
 		}
 		switch e.Status {
 		case "matched":
@@ -947,14 +955,17 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 	return data
 }
 
-// buildFileSummary produces a compact summary like "3 file, 5 skip" or "all skip".
-func buildFileSummary(nFile, nSkip, nErr int) string {
+// buildFileSummary produces a compact summary like "3 file, 5 skip, 1 repair".
+func buildFileSummary(nFile, nSkip, nRepair, nErr int) string {
 	var parts []string
 	if nFile > 0 {
 		parts = append(parts, fmt.Sprintf("%d file", nFile))
 	}
 	if nSkip > 0 {
 		parts = append(parts, fmt.Sprintf("%d skip", nSkip))
+	}
+	if nRepair > 0 {
+		parts = append(parts, fmt.Sprintf("%d repair", nRepair))
 	}
 	if nErr > 0 {
 		parts = append(parts, fmt.Sprintf("%d error", nErr))
@@ -1883,10 +1894,35 @@ func (h *Handler) saveSettings(w http.ResponseWriter, r *http.Request) {
 
 	// Read download_root[] — repeated field name; empty values dropped.
 	var downloadRoots []string
-	for _, v := range r.Form["download_root"] {
+	rootModes, modesSubmitted := r.Form["download_root_mode"]
+	if modesSubmitted {
+		if len(rootModes) != len(r.Form["download_root"]) {
+			http.Error(w, "download root mode count does not match roots", http.StatusBadRequest)
+			return
+		}
+		settings.RootFileModes = nil
+	}
+	for i, v := range r.Form["download_root"] {
 		if v = strings.TrimSpace(v); v != "" {
 			downloadRoots = append(downloadRoots, v)
+			if i < len(rootModes) {
+				mode := model.FileMode(rootModes[i])
+				switch mode {
+				case "":
+				case model.ModeHardlink, model.ModeCopy, model.ModeMove:
+					if settings.RootFileModes == nil {
+						settings.RootFileModes = make(map[string]model.FileMode)
+					}
+					settings.RootFileModes[v] = mode
+				default:
+					http.Error(w, "invalid download root file mode", http.StatusBadRequest)
+					return
+				}
+			}
 		}
+	}
+	if len(downloadRoots) == 0 {
+		settings.RootFileModes = nil
 	}
 	settings.DownloadRoots = downloadRoots
 

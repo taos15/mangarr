@@ -25,10 +25,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -156,7 +159,7 @@ func main() {
 		Mode:         settings.FileMode,
 		Scheme:       settings.RenameScheme,
 		VolumeScheme: settings.VolumeRenameScheme,
-		RecycleBin:   bin,
+		Imports:      st,
 	}
 	if filr.Mode == "" {
 		filr.Mode = model.ModeHardlink
@@ -306,7 +309,7 @@ func main() {
 	}
 
 	// Wire the planner into the poller so Preview can call Plan.
-	p.Planner = filr
+	p.Planner = filerAdpt
 
 	// Suwayomi adapter — shared by the orchestrator (built later) and the
 	// web handler. Fresh-per-call so URL/cred edits take effect without a
@@ -603,8 +606,7 @@ func lastPathComponent(p string) string {
 //
 // settings is re-read on every call (fresh-per-call, like the scanner and
 // Suwayomi adapters) so mode and rename-scheme edits in the UI take effect on
-// the next filing pass without a restart. The Filer is shared with the
-// preview Planner, which therefore sees the same refreshed schemes.
+// the next filing pass without a restart. Preview uses the same settings.
 type filerAdapter struct {
 	inner    *filer.Filer
 	settings interface {
@@ -612,21 +614,53 @@ type filerAdapter struct {
 	}
 }
 
-func (a *filerAdapter) File(s model.Series, dstRoot string) error {
+func (a *filerAdapter) configured(source string) (filer.Filer, error) {
+	f := *a.inner
 	if a.settings != nil {
-		if set, err := a.settings.GetSettings(); err != nil {
-			log.Printf("filer: get settings: %v (keeping current schemes)", err)
-		} else {
-			if set.FileMode != "" {
-				a.inner.Mode = set.FileMode
+		set, err := a.settings.GetSettings()
+		if err != nil {
+			return f, fmt.Errorf("load filing settings: %w", err)
+		}
+		if set.FileMode != "" {
+			f.Mode = set.FileMode
+		}
+		if set.RenameScheme != "" {
+			f.Scheme = set.RenameScheme
+		}
+		f.VolumeScheme = set.VolumeRenameScheme
+		global := f.Mode
+		longest := -1
+		for _, root := range set.DownloadRoots {
+			rootPath := filepath.Clean(root)
+			rel, err := filepath.Rel(rootPath, source)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || len(rootPath) <= longest {
+				continue
 			}
-			if set.RenameScheme != "" {
-				a.inner.Scheme = set.RenameScheme
+			longest = len(rootPath)
+			f.Mode = global
+			switch mode := set.RootFileModes[root]; mode {
+			case model.ModeHardlink, model.ModeCopy, model.ModeMove:
+				f.Mode = mode
 			}
-			a.inner.VolumeScheme = set.VolumeRenameScheme
 		}
 	}
-	return a.inner.File(s.Title, s.SourcePath, dstRoot)
+	return f, nil
+}
+
+func (a *filerAdapter) File(s model.Series, dstRoot string) error {
+	f, err := a.configured(s.SourcePath)
+	if err != nil {
+		return err
+	}
+	return f.File(s.Title, s.SourcePath, dstRoot)
+}
+
+func (a *filerAdapter) Plan(series, srcDir, dstRoot string) ([]filer.PlanEntry, error) {
+	f, err := a.configured(srcDir)
+	if err != nil {
+		return nil, err
+	}
+	return f.Plan(series, srcDir, dstRoot)
 }
 
 // suwayomiOrchAdapter satisfies orchestrator.SuwayomiClient by building a

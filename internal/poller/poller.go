@@ -527,9 +527,13 @@ func (p *Poller) logConflicts(title, via string, ce *filer.ConflictError) {
 		if i == maxNamed {
 			break
 		}
-		names = append(names, filepath.Base(c.Src)+" vs "+filepath.Base(c.ClaimedBy))
+		name := filepath.Base(c.Src) + " vs " + filepath.Base(c.ClaimedBy)
+		if c.Reason != "" {
+			name += ": " + c.Reason
+		}
+		names = append(names, name)
 	}
-	detail := fmt.Sprintf("%d file(s) not filed: destination owned by another file: %s",
+	detail := fmt.Sprintf("%d file conflict(s): %s",
 		len(ce.Conflicts), strings.Join(names, "; "))
 	if extra := len(ce.Conflicts) - maxNamed; extra > 0 {
 		detail += fmt.Sprintf(" (+%d more)", extra)
@@ -748,6 +752,21 @@ func (p *Poller) ResolveLibraryDir(ctx context.Context, seriesID int64) (string,
 	b, ok := bindings[bindingID]
 	if !ok {
 		return "", nil
+	}
+	if imports, ok := p.Store.(filer.ImportStore); ok {
+		records, err := imports.ListImports(filepath.Clean(s.SourcePath), filepath.Clean(b.LibraryRoot))
+		if err != nil {
+			return "", err
+		}
+		if len(records) != 0 {
+			dir := filepath.Dir(records[0].Destination)
+			for _, record := range records[1:] {
+				if filepath.Dir(record.Destination) != dir {
+					return "", fmt.Errorf("managed files span multiple destination directories")
+				}
+			}
+			return dir, nil
+		}
 	}
 	scheme := ""
 	if p.Settings != nil {

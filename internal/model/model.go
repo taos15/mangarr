@@ -149,7 +149,8 @@ const (
 const DefaultVolumeRenameScheme = "{series}/{series} - Vol.{volume}.cbz"
 
 type Settings struct {
-	DownloadRoots []string `json:"download_roots"` // managed via UI; env seeds on first boot
+	DownloadRoots []string            `json:"download_roots"`            // managed via UI; env seeds on first boot
+	RootFileModes map[string]FileMode `json:"root_file_modes,omitempty"` // omitted roots inherit FileMode
 	FileMode      FileMode
 	RenameScheme  string // e.g. "{series}/{series} - Ch.{chapter}.cbz"
 	// VolumeRenameScheme names whole-volume archives (files whose name
