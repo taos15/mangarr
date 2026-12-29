@@ -42,16 +42,14 @@ func suwayomiStubServer(t *testing.T, categories []map[string]any, status int) *
 
 // newSuwayomiHandler builds a Handler whose store carries pre-set Suwayomi
 // settings. baseURL "" means leave the URL empty (feature-disabled path).
-// libIDs are the saved KavitaLibIDsByType so the override-card filter has
-// non-empty input.
-func newSuwayomiHandler(suwayomiURL string, overrides map[int64]int64, libIDs map[model.ContentType]int64) *Handler {
+// Bindings and override values use local binding IDs.
+func newSuwayomiHandler(suwayomiURL string, overrides map[int64]int64, bindings ...model.Binding) *Handler {
 	st := &fakeStore{
+		bindings: bindings,
 		settings: model.Settings{
-			SuwayomiBaseURL:           suwayomiURL,
-			SuwayomiAuthType:          model.SuwayomiAuthNone,
-			SuwayomiCategoryOverrides: overrides,
-			LibraryRoots:              map[model.ContentType]string{},
-			KavitaLibIDsByType:        libIDs,
+			SuwayomiBaseURL:          suwayomiURL,
+			SuwayomiAuthType:         model.SuwayomiAuthNone,
+			SuwayomiCategoryBindings: overrides,
 		},
 	}
 	return NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
@@ -60,7 +58,7 @@ func newSuwayomiHandler(suwayomiURL string, overrides map[int64]int64, libIDs ma
 // ---- Truth statement: Settings page renders Suwayomi Connection panel below Kavita Connection.
 
 func TestSettingsPageRendersSuwayomiConnectionPanel(t *testing.T) {
-	h := newSuwayomiHandler("", nil, map[model.ContentType]int64{})
+	h := newSuwayomiHandler("", nil)
 	req := httptest.NewRequest(http.MethodGet, "/settings", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -84,7 +82,7 @@ func TestSettingsPageRendersSuwayomiConnectionPanel(t *testing.T) {
 // ---- Truth statement: Suwayomi Connection panel includes URL, auth-type, username, password, Test button.
 
 func TestSuwayomiConnectionPanelHasAllFields(t *testing.T) {
-	h := newSuwayomiHandler("http://suwayomi.example:4567", nil, map[model.ContentType]int64{})
+	h := newSuwayomiHandler("http://suwayomi.example:4567", nil)
 	req := httptest.NewRequest(http.MethodGet, "/settings", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -114,7 +112,7 @@ func TestSuwayomiTestEndpointReportsCategoryCount(t *testing.T) {
 	srv := suwayomiStubServer(t, cats, 0)
 	defer srv.Close()
 
-	h := newSuwayomiHandler(srv.URL, nil, map[model.ContentType]int64{})
+	h := newSuwayomiHandler(srv.URL, nil)
 	req := httptest.NewRequest(http.MethodGet, "/api/suwayomi/test", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -183,7 +181,7 @@ func TestSuwayomiTestEndpointDoesNotLeakURLOrPassword(t *testing.T) {
 // ---- Truth statement: Settings page renames "Kavita Libraries" → "Library Map".
 
 func TestSettingsPageHasLibraryMapHeading(t *testing.T) {
-	h := newSuwayomiHandler("", nil, map[model.ContentType]int64{})
+	h := newSuwayomiHandler("", nil)
 	req := httptest.NewRequest(http.MethodGet, "/settings", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -208,9 +206,7 @@ func TestOverrideRowsHaveDropdownsAndDelete(t *testing.T) {
 	srv := suwayomiStubServer(t, cats, 0)
 	defer srv.Close()
 
-	h := newSuwayomiHandler(srv.URL, map[int64]int64{5: 2}, map[model.ContentType]int64{
-		model.TypeManga: 1, model.TypeManhwa: 2,
-	})
+	h := newSuwayomiHandler(srv.URL, map[int64]int64{5: 2}, model.Binding{ID: 2, Name: "Manhwa"})
 	req := httptest.NewRequest(http.MethodGet, "/api/suwayomi/categories/fragment", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -254,13 +250,13 @@ func TestSaveSettingsPersistsOverrideRows(t *testing.T) {
 	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
 
 	form := url.Values{
-		"file_mode":              {"hardlink"},
-		"rename_scheme":          {"{series}/{series} - Ch.{chapter}.cbz"},
-		"poll_minutes":           {"15"},
-		"suwayomi_base_url":      {"http://suwayomi:4567"},
-		"suwayomi_auth_type":     {"basic"},
-		"suwayomi_username":      {"admin"},
-		"suwayomi_password":      {"test-placeholder-pw"},
+		"file_mode":          {"hardlink"},
+		"rename_scheme":      {"{series}/{series} - Ch.{chapter}.cbz"},
+		"poll_minutes":       {"15"},
+		"suwayomi_base_url":  {"http://suwayomi:4567"},
+		"suwayomi_auth_type": {"basic"},
+		"suwayomi_username":  {"admin"},
+		"suwayomi_password":  {"test-placeholder-pw"},
 		// Submit the seeded bindings so Task 6's validateBindingsNotReferenced
 		// doesn't reject (overrides below reference IDs 1 and 2).
 		"binding_id_keep1":           {"1"},
@@ -272,14 +268,14 @@ func TestSaveSettingsPersistsOverrideRows(t *testing.T) {
 		"binding_library_root_keep2": {"/m/w"},
 		"binding_kavita_lib_keep2":   {"2"},
 		// Plan B v2 renamed override_library_<idx> → override_binding_<idx>.
-		"override_category_0":    {"5"},
-		"override_binding_0":     {"2"},
-		"override_category_1":    {"7"},
-		"override_binding_1":     {"1"},
-		"override_category_2":    {"0"}, // dropped: empty category
-		"override_binding_2":     {"3"},
-		"override_category_3":    {"9"},
-		"override_binding_3":     {"0"}, // dropped: empty binding
+		"override_category_0": {"5"},
+		"override_binding_0":  {"2"},
+		"override_category_1": {"7"},
+		"override_binding_1":  {"1"},
+		"override_category_2": {"0"}, // dropped: empty category
+		"override_binding_2":  {"3"},
+		"override_category_3": {"9"},
+		"override_binding_3":  {"0"}, // dropped: empty binding
 	}
 	req := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -323,9 +319,7 @@ func TestOverrideRowWithStaleCategoryRendersUnknown(t *testing.T) {
 	srv := suwayomiStubServer(t, cats, 0)
 	defer srv.Close()
 
-	h := newSuwayomiHandler(srv.URL, map[int64]int64{99: 2}, map[model.ContentType]int64{
-		model.TypeManga: 1, model.TypeManhwa: 2,
-	})
+	h := newSuwayomiHandler(srv.URL, map[int64]int64{99: 2}, model.Binding{ID: 2, Name: "Manhwa"})
 	req := httptest.NewRequest(http.MethodGet, "/api/suwayomi/categories/fragment", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -397,12 +391,10 @@ func TestEmptySuwayomiURLDoesNotCallNetwork(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Note: settings has the kavita libs picked but NO Suwayomi URL.
+	// Settings has a binding but no Suwayomi URL.
 	// The fragment endpoint must render the configure-first prompt and
 	// MUST NOT hit the network.
-	h := newSuwayomiHandler("", map[int64]int64{}, map[model.ContentType]int64{
-		model.TypeManga: 1, model.TypeManhwa: 2,
-	})
+	h := newSuwayomiHandler("", map[int64]int64{5: 2}, model.Binding{ID: 2, Name: "Manhwa"})
 	req := httptest.NewRequest(http.MethodGet, "/api/suwayomi/categories/fragment", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -413,29 +405,39 @@ func TestEmptySuwayomiURLDoesNotCallNetwork(t *testing.T) {
 	if !strings.Contains(body, "Set the base URL") {
 		t.Errorf("expected configure-first prompt; body:\n%s", body)
 	}
+	if !strings.Contains(body, `<option value="5" selected>Unknown (ID: 5)</option>`) || !strings.Contains(body, `<option value="2" selected>Manhwa</option>`) {
+		t.Errorf("saved override missing without Suwayomi URL: %s", body)
+	}
 	if called {
 		t.Errorf("network call made even though Suwayomi base URL is empty")
 	}
 }
 
-// ---- Truth statement: empty KavitaLibIDsByType → inline prompt to configure AniList first.
-
-func TestNoAniListClassificationShowsConfigureFirstPrompt(t *testing.T) {
-	cats := []map[string]any{{"id": 1, "name": "Test", "order": 1}}
-	srv := suwayomiStubServer(t, cats, 0)
-	defer srv.Close()
-
-	h := newSuwayomiHandler(srv.URL, nil, map[model.ContentType]int64{})
+func TestLegacyLibrariesDoNotEnableOverrideEditorWithoutBindings(t *testing.T) {
+	h := NewHandler(HandlerOpts{Store: &fakeStore{settings: model.Settings{
+		KavitaLibIDsByType: map[model.ContentType]int64{model.TypeManga: 42},
+	}}, Runner: &fakeRunner{}})
 	req := httptest.NewRequest(http.MethodGet, "/api/suwayomi/categories/fragment", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	body := rr.Body.String()
-	if !strings.Contains(body, "Configure AniList") {
-		t.Errorf("expected 'Configure AniList' prompt when KavitaLibIDsByType empty; body:\n%s", body)
+	if !strings.Contains(body, "Save at least one library binding") || strings.Contains(body, "+ Add override") {
+		t.Errorf("expected binding setup prompt without an add control; body:\n%s", body)
 	}
 }
 
-// ---- Truth statement: override-row Kavita library dropdown filtered to KavitaLibIDsByType.
+func TestOverrideFragmentPreservesSavedRowDuringCategoryFailure(t *testing.T) {
+	srv := suwayomiStubServer(t, nil, http.StatusServiceUnavailable)
+	defer srv.Close()
+	h := newSuwayomiHandler(srv.URL, map[int64]int64{5: 2}, model.Binding{ID: 2, Name: "Shared"})
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/api/suwayomi/categories/fragment", nil))
+	for _, want := range []string{"Suwayomi unreachable", `<option value="5" selected>Unknown (ID: 5)</option>`, `<option value="2" selected>Shared</option>`} {
+		if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), want) {
+			t.Errorf("wanted %q in HTTP 200 fragment, got %d: %s", want, res.Code, res.Body.String())
+		}
+	}
+}
 
 // TestOverrideRowBindingDropdownListsAllBindings pins Plan B v2's widening
 // of the override-row right-hand dropdown. v1 filtered to the three primary
@@ -615,17 +617,17 @@ func TestFormatViaWithSettingsDelegatesNonDefaultBindingShapes(t *testing.T) {
 func TestParseSuwayomiOverrides(t *testing.T) {
 	form := map[string][]string{
 		// Plan B v2 renamed override_library_<idx> → override_binding_<idx>.
-		"override_category_0":    {"5"},
-		"override_binding_0":     {"100"},
-		"override_category_1":    {"7"},
-		"override_binding_1":     {"200"},
-		"override_category_99":   {"0"}, // dropped
-		"override_binding_99":    {"300"},
-		"override_category_100":  {"50"},
-		"override_binding_100":   {"0"}, // dropped
-		"override_category_xyz":  {"60"},
-		"override_binding_xyz":   {"400"},
-		"unrelated_field":        {"ignored"},
+		"override_category_0":   {"5"},
+		"override_binding_0":    {"100"},
+		"override_category_1":   {"7"},
+		"override_binding_1":    {"200"},
+		"override_category_99":  {"0"}, // dropped
+		"override_binding_99":   {"300"},
+		"override_category_100": {"50"},
+		"override_binding_100":  {"0"}, // dropped
+		"override_category_xyz": {"60"},
+		"override_binding_xyz":  {"400"},
+		"unrelated_field":       {"ignored"},
 	}
 	got := parseSuwayomiOverrides(form)
 	want := map[int64]int64{5: 100, 7: 200, 60: 400}
@@ -689,7 +691,7 @@ func TestSuwayomiCategoriesEndpoint(t *testing.T) {
 	}
 	srv := suwayomiStubServer(t, cats, 0)
 	defer srv.Close()
-	h := newSuwayomiHandler(srv.URL, nil, map[model.ContentType]int64{})
+	h := newSuwayomiHandler(srv.URL, nil)
 	req := httptest.NewRequest(http.MethodGet, "/api/suwayomi/categories", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -726,7 +728,7 @@ func TestSuwayomiWebCategoryEmptyAndGraphQLError(t *testing.T) {
 				w.Write([]byte(tc.payload))
 			}))
 			defer srv.Close()
-			h := newSuwayomiHandler(srv.URL, nil, nil)
+			h := newSuwayomiHandler(srv.URL, nil)
 			test := httptest.NewRecorder()
 			h.ServeHTTP(test, httptest.NewRequest(http.MethodGet, "/api/suwayomi/test", nil))
 			var response suwayomiTestResponse
@@ -752,12 +754,12 @@ func TestSuwayomiWebCategoryEmptyAndGraphQLError(t *testing.T) {
 func TestParseSuwayomiOverridesDuplicateCategoryDeterministic(t *testing.T) {
 	form := map[string][]string{
 		// Plan B v2 renamed override_library_<idx> → override_binding_<idx>.
-		"override_category_0":  {"5"},
-		"override_binding_0":   {"100"},
-		"override_category_1":  {"5"}, // same category as row 0
-		"override_binding_1":   {"200"},
-		"override_category_2":  {"5"}, // same category as rows 0 + 1
-		"override_binding_2":   {"300"},
+		"override_category_0": {"5"},
+		"override_binding_0":  {"100"},
+		"override_category_1": {"5"}, // same category as row 0
+		"override_binding_1":  {"200"},
+		"override_category_2": {"5"}, // same category as rows 0 + 1
+		"override_binding_2":  {"300"},
 	}
 	const want = int64(300) // index 2 is highest → its library wins
 	for i := 0; i < 200; i++ {
@@ -788,10 +790,10 @@ func TestRefreshFragmentBindingLabelsMatchSettings(t *testing.T) {
 			{ID: 200, Name: "My Manhwa Library"},
 		},
 		settings: model.Settings{
-			SuwayomiBaseURL:           swSrv.URL,
-			SuwayomiAuthType:          model.SuwayomiAuthNone,
-			SuwayomiCategoryOverrides: map[int64]int64{5: 200},
-			LibraryRoots:              map[model.ContentType]string{},
+			SuwayomiBaseURL:          swSrv.URL,
+			SuwayomiAuthType:         model.SuwayomiAuthNone,
+			SuwayomiCategoryBindings: map[int64]int64{5: 200},
+			LibraryRoots:             map[model.ContentType]string{},
 			KavitaLibIDsByType: map[model.ContentType]int64{
 				model.TypeManga: 100,
 			},
@@ -819,31 +821,3 @@ func TestRefreshFragmentBindingLabelsMatchSettings(t *testing.T) {
 		t.Errorf("fragment missing selected binding option value=200; body:\n%s", body)
 	}
 }
-
-// kavitaTestLibrary is the trimmed Kavita library shape the stub server returns.
-type kavitaTestLibrary struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
-	Type int    `json:"type"`
-}
-
-// kavitaStubLibServer mimics the subset of the Kavita API the override-name
-// resolver hits: /api/Plugin/authenticate + /api/Library/Libraries.
-func kavitaStubLibServer(t *testing.T, libs []kavitaTestLibrary) *httptest.Server {
-	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.Contains(r.URL.Path, "/api/plugin/authenticate"):
-			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(`{"token":"jwt123"}`))
-		case strings.Contains(r.URL.Path, "/api/Library"):
-			w.Header().Set("Content-Type", "application/json")
-			body, _ := json.Marshal(libs)
-			w.Write(body)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-}
-
-
