@@ -2778,8 +2778,8 @@ func TestSaveSettingsFormPostUpdatesDownloadRoots(t *testing.T) {
 
 func TestBrowseFromCurrentPathRendersHxVals(t *testing.T) {
 	// After Plan B Task 8 the v1 Library Roots browse buttons are gone, so
-	// this test now exercises the Download Roots browse buttons (the only
-	// remaining Browse-button surface on the Settings page).
+	// this test now exercises the Download Roots browse buttons. Library
+	// bindings are covered by TestSettingsPageBindingRowHasBrowseButton.
 	st := &fakeStore{
 		settings: model.Settings{
 			DownloadRoots:      []string{"/media/Downloads/suwayomi"},

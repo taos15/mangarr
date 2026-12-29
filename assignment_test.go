@@ -73,23 +73,27 @@ func TestUnmatchedAssignmentUsesSavedBinding(t *testing.T) {
 	assertAssignment(t, st, id, bindings[0].ID, model.StatusFiled)
 	// Preview hydrates the override from the reopened store, rather than
 	// supplying the expected binding ID directly to the classifier.
-	p.Store, p.Bindings, p.Assignments = st, st, st
+	p.Store, p.Bindings, p.Assignments, p.Activity = st, st, st, st
+	p.Filer.(*filerAdapter).settings = st
 	p.Classifier = classifier.New(nil, nil, st)
 	preview, err := p.PreviewOne(context.Background(), id)
-	if err != nil || preview.Status != "matched" || preview.DstRoot != root {
+	if err != nil || preview.Status != "matched" || preview.DstRoot != root || preview.Reason != classifier.ViaManual {
 		t.Fatalf("reopened Preview did not honor the manual binding: %+v, %v", preview, err)
 	}
 	row, err := st.GetSeriesByID(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	decision, err := p.Classifier.Classify(context.Background(), classifier.ScanItem{Title: row.Title, ManualBindingID: row.ManualBindingID})
-	if err != nil || decision.BindingID != bindings[0].ID || decision.Via != classifier.ViaManual {
-		t.Fatalf("expected persisted manual route: %+v, %v", decision, err)
+	// Only a rescan that really files can place a new chapter.
+	if err := os.WriteFile(filepath.Join(source, "Chapter 2.cbz"), []byte("second chapter"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	p.Scanner, p.Unmatched = assignmentScanner{row}, st
 	if err := p.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "Fixture", "Fixture - Ch.2.cbz")); err != nil {
+		t.Fatalf("rescan did not file through the reopened store: %v", err)
 	}
 	assertAssignment(t, st, id, bindings[0].ID, model.StatusFiled)
 }

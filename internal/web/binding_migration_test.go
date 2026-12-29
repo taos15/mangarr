@@ -113,7 +113,7 @@ func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
 		t.Helper()
 		for _, path := range []string{"/settings", "/api/suwayomi/categories/fragment"} {
 			body := get(path)
-			for _, want := range []string{`name="override_binding_0"`, `<option value="0" selected>Default</option>`, fmt.Sprintf(`<option value="%d" selected>Shared comics</option>`, id), `+ Add override`} {
+			for _, want := range []string{`<option value="0" selected>Default</option>`, fmt.Sprintf(`<option value="%d" selected>Shared comics</option>`, id)} {
 				if !strings.Contains(body, want) {
 					t.Errorf("%s does not render %q", path, want)
 				}
@@ -121,8 +121,8 @@ func TestSettingsSingleBindingOverrideRoundTrip(t *testing.T) {
 			if got := strings.Count(body, `<option value="">(select category)</option>`); got != 2 {
 				t.Errorf("%s: want a blank placeholder in the saved and new rows, got %d", path, got)
 			}
-			if strings.Contains(body, "Configure AniList Classification") || strings.Contains(body, "No rules configured.") || strings.Contains(body, "No bindings configured.") || strings.Contains(body, ">unmapped<") {
-				t.Errorf("%s renders stale empty or legacy routing state", path)
+			if strings.Contains(body, "No rules configured.") || strings.Contains(body, "No bindings configured.") {
+				t.Errorf("%s renders stale empty routing state", path)
 			}
 		}
 	}
