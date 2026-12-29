@@ -4,19 +4,21 @@
 <header class="page-header">
   <div style="display:flex;align-items:baseline;gap:0;">
     <h1 class="page-title">Unmatched</h1>
-    <span class="page-subtitle">Series AniList couldn&#39;t classify — pick a type to file them.</span>
+    <span class="page-subtitle">Pick a saved library binding to file a series now.</span>
   </div>
 </header>
 <div class="page-body">
   <div class="content-container">
 {{if .Items}}
+{{if .BindError}}<p class="flash flash-err">Could not load saved bindings. Reload the page to try again.</p>
+{{else if not .Bindings}}<p class="empty-state">Save a library binding with a destination in <a href="/settings">Settings</a> before assigning a series.</p>{{end}}
 <div class="data-table-wrap">
 <table>
   <thead><tr>
     <th>Title</th>
     <th>Source</th>
     <th>Chapters</th>
-    <th class="td-right">Assign type</th>
+    <th class="td-right">Assign binding</th>
   </tr></thead>
   <tbody>
   {{range .Items}}
@@ -25,17 +27,22 @@
     <td class="td-dim">{{.Source}}</td>
     <td class="td-dim">{{.ChapterCount}}</td>
     <td class="td-right">
+      {{if .AssignmentRecoveryRoot}}
+      <p>Previous filing may have placed files in <code>{{.AssignmentRecoveryRoot}}</code>. Inspect both locations, restore any missing source files, then choose the same destination.</p>
+      {{end}}
+      {{if $.Bindings}}
       <form class="reclassify-form"
         hx-post="/api/series/{{.ID}}/assign"
         hx-target="#unmatched-{{.ID}}"
         hx-swap="outerHTML">
-        <select name="type" class="reclassify-select">
-          <option value="Manga">Manga</option>
-          <option value="Manhwa">Manhwa</option>
-          <option value="Manhua">Manhua</option>
+        <select name="binding_id" aria-label="Library binding" class="reclassify-select" required>
+          <option value="">Select a binding</option>
+          {{range $.Bindings}}<option value="{{.ID}}">{{.Name}}</option>{{end}}
         </select>
+        {{if .AssignmentRecoveryRoot}}<label><input type="checkbox" name="confirm_recovery" value="true" required> I reconciled the source and destination</label>{{end}}
         <button type="submit" class="btn-sm">Assign</button>
       </form>
+      {{end}}
     </td>
   </tr>
   {{end}}

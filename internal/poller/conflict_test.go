@@ -24,7 +24,7 @@ func TestRunOnceRecordsConflictAsPartialSuccess(t *testing.T) {
 	rec := &recorder{errFile: ce}
 	st, dec := mangaBinding(filepath.FromSlash("/lib/Manga"), 1)
 	metrics := newFakeMetrics()
-	seriesStore := &fakeSeriesStore{series: map[int64]model.Series{}}
+	seriesStore := &fakeSeriesStore{series: map[int64]model.Series{1: {ID: 1, Status: model.StatusPending}}}
 	p := &Poller{
 		Scanner:    fakeScanner{out: []model.Series{{Title: "Dragon Ball"}}},
 		Classifier: &fakeClassifier{decision: dec},

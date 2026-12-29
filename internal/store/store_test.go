@@ -304,12 +304,12 @@ func TestUpsertSeriesReturnsCorrectIDOnUpdateAfterOtherInserts(t *testing.T) {
 // contract: an upsert with empty Type (the Scanner-built shape) must
 // NOT erase a previously-written Type. Same for ManualBindingID.
 // Without this, the poller's per-tick upfront upsert would clobber
-// the FileOne manual-classify Type and the UI-set ManualBindingID
+// the legacy series Type and the UI-set ManualBindingID
 // on every successful tick.
 func TestUpsertSeriesPreservesTypeAndManualBinding(t *testing.T) {
 	s := newTestStore(t)
 
-	// Seed: FileOne-style row with a written Type and a UI-set override.
+	// Seed a legacy Type alongside a UI-set override.
 	in := model.Series{
 		Title:      "Solo Leveling",
 		SourcePath: "/dl/solo",

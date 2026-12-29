@@ -29,6 +29,20 @@ var migrations = []migration{
 	{8, "series-tags", migrateSeriesTags},
 	{9, "series-missing-since", migrateSeriesMissingSince},
 	{10, "honest-counts-columns", migrateHonestCountsColumns},
+	{11, "assignment-recovery-root", migrateAssignmentRecoveryRoot},
+}
+
+func migrateAssignmentRecoveryRoot(tx *sql.Tx) error {
+	var name string
+	err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='series'`).Scan(&name)
+	if err == sql.ErrNoRows {
+		return nil // Migration-only fixtures may not create the legacy table.
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`ALTER TABLE series ADD COLUMN assignment_recovery_root TEXT NOT NULL DEFAULT ''`)
+	return err
 }
 
 // migrateSeriesManualBinding adds the manual_binding_id column to the

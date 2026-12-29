@@ -66,7 +66,7 @@ Each is an independently testable Go package with one purpose:
 - **Signal:** AniList `Media.countryOfOrigin` — `JP` → Manga, `KR` → Manhwa, `CN`/`TW` → Manhua.
 - **Title source:** ComicInfo.xml `<Series>` (both downloaders embed it); folder name fallback.
 - **Caching:** classifications cached by normalized title to respect AniList's ~90 req/min limit; backoff on 429.
-- **Ambiguity:** if AniList returns no match, multiple equally-likely matches, or a country mangarr doesn't map, the series goes to the **Unmatched queue** — files stay in Downloads, nothing is mis-filed. The user resolves it in the UI; the decision is remembered (keyed by title) so it auto-applies next time.
+- **Ambiguity:** a series without a matching route goes to **Unmatched**. The operator can assign a saved binding; that override belongs to the series record.
 
 ## Filing
 
@@ -84,7 +84,9 @@ Each is an independently testable Go package with one purpose:
 Stripped-down Sonarr in spirit. Internal-only.
 
 - **Series** — everything organized: title, classified type, source, chapter count, status; per-series re-classify/override.
-- **Unmatched** — series AniList couldn't place; pick type/library, choice remembered.
+- **Unmatched** — select a saved library binding to file an unmatched series immediately. The choice is saved for that series, not for every series with the same title.
+- **Assign endpoint:** `POST /api/series/{id}/assign` takes a form-encoded `binding_id` (the local ID from `GET /api/bindings`, not a reader library ID). A successful assignment returns an empty 200; the old `type`-only request is no longer supported.
+- **Interrupted assignment:** file placement is not rolled back. Check the previous destination displayed in Unmatched and Activity, inspect both paths and restore missing source files from a verified copy. To retry, select a saved binding with the same destination and confirm that the files have been reconciled (`confirm_recovery=true`). If the binding was removed or moved, restore a binding to the original destination before retrying. The confirmation does not compare or recover files automatically.
 - **Activity / History** — every filing action with timestamp and outcome; a manual "Rescan now" action.
 - **Settings** — type→library folder mappings + Kavita library IDs, move mode, rename scheme, poll interval, Kavita connection, AniList options.
 

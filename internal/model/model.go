@@ -14,8 +14,6 @@ import "time"
 //  2. Settings.LibraryRoots / Settings.KavitaLibIDsByType / Series.Type
 //     are still on the wire so a rollback to the v1 classifier finds
 //     its data.
-//  3. The poller's FileOne (manual classify-from-Unmatched) still takes
-//     a ContentType from the UI.
 //
 // Plan C is expected to drop the deprecated v1 Settings fields one
 // release after Plan A lands, at which point ContentType can be removed
@@ -69,6 +67,9 @@ type Series struct {
 	Status       Status
 	ChapterCount int
 	UpdatedAt    time.Time
+	// AssignmentRecoveryRoot records where an unfinished immediate assignment
+	// may have placed files. It is cleared only by a successful assignment.
+	AssignmentRecoveryRoot string `json:"assignment_recovery_root,omitempty"`
 	// MissingSince is set by the reconcile pass when the series' source
 	// folder is first observed absent; nil when present on disk. When the
 	// gap exceeds the reconcile grace, Status flips to StatusOrphaned.
