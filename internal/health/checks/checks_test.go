@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gavinmcfall/mangarr/internal/health"
@@ -43,56 +45,57 @@ func TestDownloadRootsCheckNoRoots(t *testing.T) {
 
 // ---- LibraryRootsCheck ----
 
-func TestLibraryRootsCheckNoSettings(t *testing.T) {
-	loader := func() (model.Settings, error) {
-		return model.Settings{}, nil
-	}
-	c := LibraryRootsCheck(loader)
-	res := c.Run(context.Background())
-	if res.Status != health.StatusError {
-		t.Errorf("want StatusError when no library roots, got %q: %s", res.Status, res.Message)
-	}
-}
-
-func TestLibraryRootsCheckOK(t *testing.T) {
+func TestLibraryRootsCheckReportsBindingProblems(t *testing.T) {
 	dir := t.TempDir()
-	loader := func() (model.Settings, error) {
-		return model.Settings{
-			LibraryRoots: map[model.ContentType]string{
-				model.TypeManga: dir,
-			},
-		}, nil
+	missing := filepath.Join(dir, "missing")
+	loop := filepath.Join(dir, "self-loop")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
 	}
-	c := LibraryRootsCheck(loader)
-	res := c.Run(context.Background())
-	if res.Status != health.StatusOK {
-		t.Errorf("want StatusOK for writable dir, got %q: %s", res.Status, res.Message)
+	good := model.Binding{ID: 1, Name: "good", LibraryRoot: dir}
+	bad := model.Binding{ID: 2, Name: "missing", LibraryRoot: missing}
+	for _, tc := range []struct {
+		name     string
+		bindings []model.Binding
+		loadErr  error
+		status   health.Status
+		messages []string
+	}{
+		{"no bindings", nil, nil, health.StatusError, []string{"No library bindings"}},
+		{"empty destination", []model.Binding{{Name: "empty"}}, nil, health.StatusError, []string{`binding "empty"`, "no destination"}},
+		{"valid does not hide missing", []model.Binding{good, bad}, nil, health.StatusWarn, []string{"1/2", missing}},
+		{"inaccessible is not hidden by missing", []model.Binding{good, bad, {Name: "loop", LibraryRoot: loop}}, nil, health.StatusError, []string{"1/3", missing, loop, "inaccessible"}},
+		{"binding read failure", nil, errors.New("db error"), health.StatusError, []string{"Failed to load library bindings", "db error"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := LibraryRootsCheck(func() ([]model.Binding, error) { return tc.bindings, tc.loadErr })
+			got := check.Run(context.Background())
+			if got.Status != tc.status || got.Remediation == "" {
+				t.Fatalf("want %s with remediation, got %+v", tc.status, got)
+			}
+			for _, want := range tc.messages {
+				if !strings.Contains(got.Message, want) {
+					t.Errorf("message %q does not contain %q", got.Message, want)
+				}
+			}
+		})
 	}
 }
 
-func TestLibraryRootsCheckMissingDir(t *testing.T) {
-	loader := func() (model.Settings, error) {
-		return model.Settings{
-			LibraryRoots: map[model.ContentType]string{
-				model.TypeManga: "/does/not/exist",
-			},
-		}, nil
-	}
-	c := LibraryRootsCheck(loader)
-	res := c.Run(context.Background())
-	if res.Status != health.StatusWarn {
-		t.Errorf("want StatusWarn for missing dir, got %q: %s", res.Status, res.Message)
-	}
-}
-
-func TestLibraryRootsCheckLoaderError(t *testing.T) {
-	loader := func() (model.Settings, error) {
-		return model.Settings{}, errors.New("db error")
-	}
-	c := LibraryRootsCheck(loader)
-	res := c.Run(context.Background())
-	if res.Status != health.StatusError {
-		t.Errorf("want StatusError on loader failure, got %q: %s", res.Status, res.Message)
+func TestLibraryRootsCheckReportsWriteProbeFailure(t *testing.T) {
+	good, denied := t.TempDir(), t.TempDir()
+	check := libraryRootsCheck(func() ([]model.Binding, error) {
+		return []model.Binding{{Name: "good", LibraryRoot: good}, {Name: "denied", LibraryRoot: denied}}, nil
+	}, func(dir, pattern string) (string, error) {
+		if dir == denied {
+			return "", os.ErrPermission
+		}
+		return os.MkdirTemp(dir, pattern)
+	})
+	got := check.Run(context.Background())
+	if got.Status != health.StatusError || !strings.Contains(got.Message, "1/2") ||
+		!strings.Contains(got.Message, denied) || !strings.Contains(got.Message, "not writable") || got.Remediation == "" {
+		t.Fatalf("expected failed write probe for one of two directories: %+v", got)
 	}
 }
 
@@ -268,7 +271,7 @@ func TestCheckIDsAreSet(t *testing.T) {
 		c    health.Check
 	}{
 		{"DownloadRoots", "download-roots", DownloadRootsCheck([]string{"/tmp"})},
-		{"LibraryRoots", "library-roots", LibraryRootsCheck(func() (model.Settings, error) { return model.Settings{}, nil })},
+		{"LibraryRoots", "library-roots", LibraryRootsCheck(func() ([]model.Binding, error) { return nil, nil })},
 		{"Kavita", "kavita", KavitaCheck(nil)},
 		{"AniList", "anilist", AniListCheck("")},
 		{"SQLite", "sqlite", SQLiteCheck(nil)},
@@ -279,34 +282,5 @@ func TestCheckIDsAreSet(t *testing.T) {
 		if tc.c.ID != tc.id {
 			t.Errorf("%s: want ID=%q, got %q", tc.name, tc.id, tc.c.ID)
 		}
-	}
-}
-
-// ---- helper for write-test coverage ----
-
-func TestLibraryRootsCheckReadOnlyDir(t *testing.T) {
-	dir := t.TempDir()
-	// Make dir read-only so mkdir inside fails.
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Skip("cannot chmod: " + err.Error())
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0o700) })
-
-	// Skip on root (root can write to 0o500 dirs).
-	if os.Getuid() == 0 {
-		t.Skip("running as root, chmod write-protection test not meaningful")
-	}
-
-	loader := func() (model.Settings, error) {
-		return model.Settings{
-			LibraryRoots: map[model.ContentType]string{
-				model.TypeManga: dir,
-			},
-		}, nil
-	}
-	c := LibraryRootsCheck(loader)
-	res := c.Run(context.Background())
-	if res.Status != health.StatusError {
-		t.Errorf("want StatusError for read-only dir, got %q: %s", res.Status, res.Message)
 	}
 }

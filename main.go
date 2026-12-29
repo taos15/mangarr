@@ -53,6 +53,10 @@ import (
 	"github.com/gavinmcfall/mangarr/internal/web"
 )
 
+func libraryRootsHealthCheck(st *store.Store) health.Check {
+	return healthchecks.LibraryRootsCheck(st.ListBindings)
+}
+
 func main() {
 	// ---- config ----
 	cfg, err := config.Load()
@@ -291,7 +295,7 @@ func main() {
 	}
 	for _, check := range []health.Check{
 		healthchecks.DownloadRootsCheck(downloadRootsLoader()),
-		healthchecks.LibraryRootsCheck(settingsLoader),
+		libraryRootsHealthCheck(st),
 		healthchecks.KavitaCheck(kavitaClient),
 		healthchecks.AniListCheck(anilistEndpoint),
 		healthchecks.SQLiteCheck(st.DB()),
