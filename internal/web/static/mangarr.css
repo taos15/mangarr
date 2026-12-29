@@ -608,6 +608,32 @@ input[type="number"].input-narrow {
   flex: 1;
 }
 
+.download-root-row .settings-label {
+  width: auto;
+  min-width: 0;
+}
+
+.download-root-row input {
+  min-width: 0;
+}
+
+.download-root-row select {
+  width: auto;
+  flex: none;
+}
+
+@media (max-width: 1080px) {
+  .download-root-row,
+  .download-root-row .settings-input-with-browse {
+    flex-wrap: wrap;
+  }
+  .download-root-row .settings-label,
+  .download-root-row .settings-input-wrap,
+  .download-root-row input {
+    flex-basis: 100%;
+  }
+}
+
 .btn-browse {
   display: inline-flex;
   align-items: center;
