@@ -147,8 +147,10 @@ ON CONFLICT(source_path) DO UPDATE SET
 	// binding_id write), at which point every updated row got the wrong id
 	// or none. source_path is UNIQUE so this SELECT is exact.
 	var id int64
-	err = s.db.QueryRow(`SELECT id FROM series WHERE source_path=?`, in.SourcePath).Scan(&id)
-	return id, err
+	if err := s.db.QueryRow(`SELECT id FROM series WHERE source_path=?`, in.SourcePath).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, s.recordIdentity(id, in.Title)
 }
 
 func (s *Store) GetSeriesByPath(path string) (model.Series, error) {

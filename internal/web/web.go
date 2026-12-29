@@ -149,6 +149,9 @@ type Store interface {
 	// Returns sql.ErrNoRows (wrapped) when no series matches — used by
 	// apiLibrarySync to resolve the Kavita destination dir for FiledCount.
 	GetSeriesByMangaID(mangaID int64) (model.Series, error)
+	// UnownedChapter returns a library chapter at or below path that the
+	// source does not verifiably own, or a pending recovery path, else "".
+	UnownedChapter(sourcePath, path string) (string, error)
 	// DeleteSeries removes the series row and its tags. Idempotent.
 	DeleteSeries(id int64) error
 	// SetSeriesMissingSince sets (or clears, when t is nil) series.missing_since.
@@ -415,6 +418,8 @@ func NewHandler(opts HandlerOpts) *Handler {
 	// series, and move a single filed chapter into the recycle bin.
 	h.mux.HandleFunc("POST /api/series/{id}/refile", h.apiSeriesRefile)
 	h.mux.HandleFunc("POST /api/series/{id}/chapter/remove", h.apiSeriesChapterRemove)
+	h.mux.HandleFunc("POST /api/series/{id}/identity", h.apiSeriesIdentity)
+	h.mux.HandleFunc("POST /api/series/{id}/file-choice", h.apiSeriesFileChoice)
 
 	// Series lifecycle: durable delete (with optional recycle-bin file removal)
 	// and restore (clear orphaned flag, reset to pending).
@@ -882,6 +887,14 @@ func (h *Handler) pagePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := buildPreviewPageData(entries)
+	if ids, ok := h.store.(identityStore); ok {
+		all, err := ids.SeriesIdentities()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		noteCandidates(data.Matched, all)
+	}
 	data.Page = "preview"
 	h.render(w, "preview.html", data)
 }
@@ -916,7 +929,7 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 			Note:       e.Note,
 		}
 		// Count chapters from chapter plans.
-		var nFile, nSkip, nRepair int
+		var nFile, nSkip, nRepair, nUpgrade int
 		for _, p := range e.ChapterPlans {
 			if p.Error != "" {
 				row.FileNotes = append(row.FileNotes, filepath.Base(p.SrcPath)+": "+p.Error)
@@ -930,6 +943,8 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 				nSkip++
 			case filer.PlanRepair:
 				nRepair++
+			case filer.PlanUpgrade:
+				nUpgrade++
 			}
 		}
 		// ChapterCount: prefer the scanner's on-disk count so unmatched
@@ -941,7 +956,7 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 			row.ChapterCount = len(e.ChapterPlans)
 		}
 		if len(e.ChapterPlans) > 0 {
-			row.FileSummary = buildFileSummary(nFile, nSkip, nRepair, len(e.ChapterPlans)-nFile-nSkip-nRepair)
+			row.FileSummary = buildFileSummary(nFile, nSkip, nRepair, nUpgrade, len(e.ChapterPlans)-nFile-nSkip-nRepair-nUpgrade)
 		}
 		switch e.Status {
 		case "matched":
@@ -956,7 +971,7 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 }
 
 // buildFileSummary produces a compact summary like "3 file, 5 skip, 1 repair".
-func buildFileSummary(nFile, nSkip, nRepair, nErr int) string {
+func buildFileSummary(nFile, nSkip, nRepair, nUpgrade, nErr int) string {
 	var parts []string
 	if nFile > 0 {
 		parts = append(parts, fmt.Sprintf("%d file", nFile))
@@ -966,6 +981,9 @@ func buildFileSummary(nFile, nSkip, nRepair, nErr int) string {
 	}
 	if nRepair > 0 {
 		parts = append(parts, fmt.Sprintf("%d repair", nRepair))
+	}
+	if nUpgrade > 0 {
+		parts = append(parts, fmt.Sprintf("%d upgrade", nUpgrade))
 	}
 	if nErr > 0 {
 		parts = append(parts, fmt.Sprintf("%d error", nErr))

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gavinmcfall/mangarr/internal/filer"
 	"github.com/gavinmcfall/mangarr/internal/model"
+	"github.com/gavinmcfall/mangarr/internal/store"
 )
 
 // chapterFileView is one row on the series detail page.
@@ -23,6 +24,7 @@ type chapterFileView struct {
 	Reason    string // populated when the plan entry was a PlanError
 	SizeBytes int64
 	ModTime   string // formatted; "" when the file doesn't exist
+	Choice    string // owner decision for a contested file; empty when none is needed
 	FileName  string // base name of DstPath — used as the remove-to-bin handle
 }
 
@@ -32,14 +34,21 @@ type chapterFileView struct {
 func chapterFiles(plans []filer.PlanEntry) []chapterFileView {
 	out := make([]chapterFileView, 0, len(plans))
 	for _, p := range plans {
-		v := chapterFileView{SrcPath: p.SrcPath, DstPath: p.DstPath, Mode: p.Mode, FileName: baseName(p.DstPath)}
+		v := chapterFileView{SrcPath: p.SrcPath, DstPath: p.DstPath, Mode: p.Mode, Choice: p.Choice, FileName: baseName(p.DstPath)}
 		switch p.Action {
 		case filer.PlanError:
 			v.Status = "error"
 			v.Reason = p.Error
+		case filer.PlanConflict:
+			v.Status = "conflict"
+			v.Reason = p.Error
 		default:
+			v.Reason = p.Note
 			if fi, err := os.Stat(p.DstPath); err == nil {
 				v.Status = "filed"
+				if p.Owner != "" {
+					v.Status = "duplicate" // the library file belongs to another source
+				}
 				v.SizeBytes = fi.Size()
 				v.ModTime = fi.ModTime().Format("2006-01-02 15:04")
 			} else {
@@ -94,6 +103,8 @@ type seriesDetailData struct {
 	Note        string
 	Files       []chapterFileView
 	Bindings    []model.Binding
+	Identity    *store.SeriesIdentity // nil when unavailable
+	Others      []*store.SeriesIdentity
 }
 
 // pageSeriesDetail renders GET /series/{id} — the per-chapter file list and
@@ -122,6 +133,25 @@ func (h *Handler) pageSeriesDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bindings, _ := h.store.ListBindings()
+	var identity *store.SeriesIdentity
+	var others []*store.SeriesIdentity
+	if ids, ok := h.store.(identityStore); ok {
+		all, err := ids.SeriesIdentities()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for _, s := range all {
+			if s.ID == id {
+				identity = s
+			}
+		}
+		for _, s := range all {
+			if identity != nil && s.Identity != identity.Identity {
+				others = append(others, s)
+			}
+		}
+	}
 
 	h.render(w, "series-detail.html", seriesDetailData{
 		Page:        "series",
@@ -134,6 +164,8 @@ func (h *Handler) pageSeriesDetail(w http.ResponseWriter, r *http.Request) {
 		Note:        entry.Note,
 		Files:       chapterFiles(entry.ChapterPlans),
 		Bindings:    bindings,
+		Identity:    identity,
+		Others:      others,
 	})
 }
 
@@ -204,7 +236,7 @@ func (h *Handler) apiSeriesChapterRemove(w http.ResponseWriter, r *http.Request)
 	// exact DstPath rather than re-deriving a path from user input.
 	var target string
 	for _, p := range entry.ChapterPlans {
-		if baseName(p.DstPath) == name {
+		if p.Owner == "" && baseName(p.DstPath) == name {
 			target = p.DstPath
 			break
 		}
@@ -217,6 +249,16 @@ func (h *Handler) apiSeriesChapterRemove(w http.ResponseWriter, r *http.Request)
 	// Defence in depth: the resolved path must sit under the destination root.
 	if !pathUnder(entry.DstRoot, target) {
 		http.Error(w, "resolved path escapes destination root", http.StatusBadRequest)
+		return
+	}
+
+	unowned, err := h.store.UnownedChapter(entry.SourcePath, target)
+	if err != nil {
+		http.Error(w, "check chapter owner: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if unowned != "" {
+		http.Error(w, "not removed: not this source's import, changed since import, or repair pending: "+unowned, http.StatusConflict)
 		return
 	}
 

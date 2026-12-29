@@ -143,6 +143,7 @@ func validateScheme(label, scheme, required, forbidden string, known []string, s
 var (
 	chapterMarker = regexp.MustCompile(`(?i)\bch(?:apter)?\.?\s*(\d+(?:\.\d+)?)`)
 	volumeMarker  = regexp.MustCompile(`(?i)\bvol(?:ume)?\.?\s*(\d+(?:\.\d+)?)`)
+	specialMarker = regexp.MustCompile(`(?i)(?:^|[\s_-])(special|extra|omake|bonus|side story)\s*(\d+(?:\.\d+)?)$`)
 	firstNumber   = regexp.MustCompile(`\d+(?:\.\d+)?`)
 )
 
@@ -155,13 +156,17 @@ func IsVolumeFile(name string) bool {
 }
 
 // ChapterNumber extracts the {chapter} value from a file name: the number
-// after a chapter marker when there is one, else the first number in the
-// name, else the name without its extension. Numbers are returned exactly as
+// after a chapter marker when there is one, else a trailing special ("Extra
+// 2"), else the first number in the name, else the name without its extension. Numbers are returned exactly as
 // written ("001" stays "001", "7.5" stays "7.5").
 func ChapterNumber(name string) string {
 	base := strings.TrimSuffix(name, filepath.Ext(name))
 	if m := chapterMarker.FindStringSubmatch(base); m != nil {
 		return m[1]
+	}
+	// "Special 1" is not chapter 1. Keep the word so both can be filed.
+	if m := specialMarker.FindStringSubmatch(base); m != nil {
+		return m[1] + " " + m[2]
 	}
 	if m := firstNumber.FindString(base); m != "" {
 		return m
@@ -212,6 +217,7 @@ const (
 	PlanFile     PlannedAction = "file"     // would create dst (hardlink/move/copy)
 	PlanSkip     PlannedAction = "skip"     // dst already exists, idempotent skip
 	PlanRepair   PlannedAction = "repair"   // would restore or finalize a managed hardlink
+	PlanUpgrade  PlannedAction = "upgrade"  // would link the preferred source of a verified duplicate
 	PlanConflict PlannedAction = "conflict" // dst is claimed by a DIFFERENT source file; nothing written
 	PlanError    PlannedAction = "error"    // would error (path traversal, etc.)
 )
@@ -224,11 +230,17 @@ type PlanEntry struct {
 	Action  PlannedAction
 	Error   string // populated when Action == PlanError or PlanConflict
 	Note    string `json:",omitempty"`
+	Owner   string `json:",omitempty"` // source of the import recorded at DstPath, when not SrcPath
+	Choice  string `json:",omitempty"` // owner decision for a contested file, or ChoiceNone
 
 	// claimedBy is the file that owns DstPath when Action == PlanConflict:
 	// an earlier source file in the same walk, or the existing library file.
 	claimedBy   string
 	repair      *Import
+	upgrade     *Import
+	previous    *Owner  // recorded owner before an upgrade
+	adopt       *Import // same inode under a new source path
+	compared    *Review // fresh comparison to remember
 	importTitle string
 }
 
@@ -300,7 +312,26 @@ func (f *Filer) File(series, srcDir, dstRoot string) error {
 	}
 	var conflicts []Conflict
 	for _, p := range plans {
+		if p.compared != nil && f.Imports != nil {
+			if err := f.Imports.SaveComparison(p.SrcPath, *p.compared); err != nil {
+				return fmt.Errorf("save comparison: %w", err)
+			}
+		}
 		switch p.Action {
+		case PlanSkip:
+			if p.adopt != nil {
+				if err := f.Imports.AdoptImport(filepath.Clean(srcDir), *p.adopt); err != nil {
+					return fmt.Errorf("record moved source: %w", err)
+				}
+			}
+		case PlanUpgrade:
+			if err := f.upgradeImport(filepath.Clean(srcDir), filepath.Clean(dstRoot), p); err != nil {
+				if errors.Is(err, errRepairDeferred) {
+					conflicts = append(conflicts, Conflict{Src: p.SrcPath, Dst: p.DstPath, ClaimedBy: p.DstPath, Reason: err.Error()})
+					continue
+				}
+				return fmt.Errorf("upgrade %s: %w", p.DstPath, err)
+			}
 		case PlanRepair:
 			if err := f.repairImport(filepath.Clean(srcDir), filepath.Clean(dstRoot), p); err != nil {
 				if errors.Is(err, errRepairDeferred) {
@@ -374,20 +405,23 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 
 	cleanRoot := filepath.Clean(dstRoot) + string(os.PathSeparator)
 	known := map[string]Import{}
-	owners := map[string]string{}
+	adopted := map[string]bool{}
 	var placedTitle string
 	var imports []Import
+	var reviews map[string]Review
 	if f.Imports != nil {
+		if placedTitle, err = f.Imports.PlacementTitle(filepath.Clean(srcDir), filepath.Clean(dstRoot)); err != nil {
+			return nil, fmt.Errorf("load placement title: %w", err)
+		}
+		if reviews, err = f.Imports.ListReviews(filepath.Clean(srcDir)); err != nil {
+			return nil, fmt.Errorf("load file reviews: %w", err)
+		}
 		imports, err = f.Imports.ListImports(filepath.Clean(srcDir), filepath.Clean(dstRoot))
 		if err != nil {
 			return nil, fmt.Errorf("load file imports: %w", err)
 		}
 		for _, record := range imports {
 			known[record.Source] = record
-			owners[record.Destination] = record.Source
-			if placedTitle == "" {
-				placedTitle = record.Title
-			}
 		}
 	}
 	claimed := map[string]string{} // dst → src that claimed it first in this walk
@@ -406,6 +440,8 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 		record, managed := known[src]
 		if managed {
 			dst = record.Destination
+		} else if reviews[src].Choice == ChoiceKeepBoth {
+			dst = keepBothPath(dst, src)
 		}
 
 		// Security: the series title comes from untrusted ComicInfo.xml.
@@ -422,18 +458,32 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 			continue
 		}
 
-		if owner := owners[dst]; owner != "" && owner != src {
-			plans = append(plans, PlanEntry{SrcPath: src, DstPath: dst, Mode: mode, Action: PlanConflict,
-				Error: "destination belongs to another recorded import", claimedBy: owner})
+		// A recorded import keeps its destination, whatever the walk order.
+		var owner *Owner
+		if !managed && f.Imports != nil {
+			if owner, err = f.Imports.ImportOwner(dst, filepath.Clean(srcDir)); err != nil {
+				return nil, err
+			}
+		}
+		if owner != nil && !owner.abandoned() {
+			p := PlanEntry{SrcPath: src, DstPath: dst, Mode: mode, Action: PlanConflict, Owner: owner.Source,
+				Error: "destination belongs to another recorded import", claimedBy: owner.Source}
+			planOwned(&p, *owner, reviews[src])
+			if p.adopt != nil {
+				adopted[owner.Source] = true
+			}
+			plans = append(plans, p)
 			continue
 		}
 		// Conflict: another file in this walk already owns dst.
 		if prev, ok := claimed[dst]; ok {
-			plans = append(plans, PlanEntry{
-				SrcPath: src, DstPath: dst, Mode: mode, Action: PlanConflict,
+			p := PlanEntry{
+				SrcPath: src, DstPath: dst, Mode: mode, Action: PlanConflict, Owner: prev,
 				Error:     fmt.Sprintf("%s renders to the same destination as %s", e.Name(), filepath.Base(prev)),
 				claimedBy: prev,
-			})
+			}
+			contest(&p, reviews[src])
+			plans = append(plans, p)
 			continue
 		}
 		claimed[dst] = src
@@ -447,7 +497,14 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 			if dstErr != nil || !insideRoot(dstRoot, dst) {
 				dstInfo = nil
 			}
-			if os.IsNotExist(dstErr) && srcInfo != nil && record.Recovery == "" && record.Before != "" && identity(srcInfo) == record.Before && record.Mode != model.ModeMove {
+			if pendingUpgrade(record) {
+				p.Mode, p.Action, p.Note, p.upgrade = record.Mode, PlanUpgrade, "resume preferred source link", &record
+				if srcInfo != nil && dstInfo != nil && !os.SameFile(srcInfo, dstInfo) {
+					if err := keepsComicInfo(src, dst); err != nil {
+						p.Action, p.Error, p.Note = PlanConflict, "existing file kept: "+err.Error()+"; inspect "+record.Recovery, ""
+					}
+				}
+			} else if os.IsNotExist(dstErr) && srcInfo != nil && record.Recovery == "" && record.Before != "" && identity(srcInfo) == record.Before && record.Mode != model.ModeMove {
 				p.Mode, p.Action = mode, PlanFile
 			} else {
 				inspectImport(&p, record, srcInfo, dstInfo)
@@ -469,24 +526,17 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 					note = ""
 				}
 			}
-			plans = append(plans, PlanEntry{
+			p := PlanEntry{
 				SrcPath: src, DstPath: dst, Mode: mode, Action: action,
 				Error:     errText,
 				Note:      note,
 				claimedBy: dst,
-			})
+			}
+			if action == PlanConflict {
+				contest(&p, reviews[src])
+			}
+			plans = append(plans, p)
 			continue
-		}
-		if f.Imports != nil {
-			owner, err := f.Imports.ImportOwner(dst)
-			if err != nil {
-				return nil, err
-			}
-			if owner != "" {
-				plans = append(plans, PlanEntry{SrcPath: src, DstPath: dst, Mode: mode, Action: PlanConflict,
-					Error: "destination belongs to another recorded import", claimedBy: owner})
-				continue
-			}
 		}
 
 		plans = append(plans, PlanEntry{
@@ -498,7 +548,7 @@ func (f *Filer) Plan(series, srcDir, dstRoot string) ([]PlanEntry, error) {
 		})
 	}
 	for _, record := range imports {
-		if record.Mode == model.ModeMove {
+		if record.Mode == model.ModeMove || adopted[record.Source] {
 			continue // an absent source is the expected result of a move
 		}
 		if _, err := os.Lstat(record.Source); os.IsNotExist(err) {

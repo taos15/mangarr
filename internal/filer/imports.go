@@ -25,7 +25,12 @@ type Import struct {
 type ImportStore interface {
 	ListImports(sourceDir, libraryRoot string) ([]Import, error)
 	SaveImport(sourceDir, libraryRoot string, file Import) error
-	ImportOwner(destination string) (string, error)
+	ImportOwner(destination, sourceDir string) (*Owner, error)
+	TransferImport(sourceDir string, file Import) error
+	AdoptImport(sourceDir string, file Import) error
+	PlacementTitle(sourceDir, libraryRoot string) (string, error)
+	ListReviews(sourceDir string) (map[string]Review, error)
+	SaveComparison(source string, review Review) error
 }
 
 func importInfo(path string) (os.FileInfo, error) {
@@ -42,6 +47,13 @@ func identity(info os.FileInfo) string {
 		return "" // unverifiable across restart on this platform
 	}
 	return fmt.Sprintf("%s:%d:%d", id, info.Size(), info.ModTime().UnixNano())
+}
+
+// Settled reports whether the destination is still the recorded file and no
+// repair or upgrade is pending. An unverifiable identity is not settled.
+func (record Import) Settled() bool {
+	info, err := importInfo(record.Destination)
+	return err == nil && record.Recovery == "" && record.After != "" && identity(info) == record.After
 }
 
 // inspectImport does not mutate either path. Only a library-side replacement
@@ -86,7 +98,7 @@ func inspectImport(p *PlanEntry, record Import, src, dst os.FileInfo) {
 		!sameDevice(src, dst) || !sameAccess(src, dst) || sameOriginalInode(record.After, dst) {
 		return
 	}
-	if err := compareCBZ(p.SrcPath, p.DstPath); err != nil {
+	if err := compareCBZ(p.SrcPath, p.DstPath, true); err != nil {
 		p.Error = err.Error()
 		return
 	}

@@ -31,6 +31,7 @@ var migrations = []migration{
 	{10, "honest-counts-columns", migrateHonestCountsColumns},
 	{11, "assignment-recovery-root", migrateAssignmentRecoveryRoot},
 	{12, "file-imports", migrateFileImports},
+	{13, "series-identities", migrateSeriesIdentities},
 }
 
 func migrateAssignmentRecoveryRoot(tx *sql.Tx) error {
