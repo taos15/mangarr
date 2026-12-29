@@ -12,7 +12,7 @@
 //	GET  /settings                   → Settings page (HTMX)
 //	POST /settings                   → Save settings (form POST, redirect back)
 //	POST /api/series/{id}/reclassify → Override a series' type (HTMX form target, Series page)
-//	POST /api/series/{id}/assign    → Classify, cache, file, and Kavita-scan one series (Unmatched page)
+//	POST /api/series/{id}/assign    → File an unmatched series using form binding_id
 //	POST /api/rescan                 → Trigger poll-scan via task registry
 //	GET  /api/preview                → JSON []PreviewEntry (dry-run pipeline)
 //	GET  /api/series                 → JSON list of all series
@@ -62,6 +62,7 @@ import (
 	"github.com/gavinmcfall/mangarr/internal/model"
 	"github.com/gavinmcfall/mangarr/internal/poller"
 	"github.com/gavinmcfall/mangarr/internal/recyclebin"
+	"github.com/gavinmcfall/mangarr/internal/store"
 	"github.com/gavinmcfall/mangarr/internal/suwayomi"
 	"github.com/gavinmcfall/mangarr/internal/tasks"
 )
@@ -88,7 +89,6 @@ type Store interface {
 	AddActivity(model.ActivityEntry) error
 	GetSettings() (model.Settings, error)
 	SaveSettings(model.Settings) error
-	SetSeriesType(id int64, ct model.ContentType) error
 	SetSeriesManualBinding(id int64, bindingID *int64) error
 	SetSeriesTags(id int64, tags []string) error
 	ListAllTags() ([]string, error)
@@ -219,9 +219,9 @@ type Previewer interface {
 }
 
 // SeriesFiler can file a single series on demand.
-// poller.Poller satisfies this interface via its FileOne method.
+// poller.Poller satisfies this interface via its AssignOne method.
 type SeriesFiler interface {
-	FileOne(ctx context.Context, seriesID int64, ct model.ContentType) error
+	AssignOne(ctx context.Context, seriesID, bindingID int64, recoveryConfirmed bool) error
 }
 
 // SeriesRefiler re-runs the filer for a single series via its current
@@ -239,6 +239,7 @@ type HandlerOpts struct {
 	Store       Store
 	Runner      Runner
 	SeriesFiler SeriesFiler    // optional; /api/series/{id}/assign returns 503 when nil
+	LockFiling  func() func()  // optional; coordinates destructive handlers with the poller
 	Refiler     SeriesRefiler  // optional; /api/series/{id}/refile returns 503 when nil
 	TaskReg     TaskRegistry   // optional; tasks routes return 503 when nil
 	HealthReg   HealthRegistry // optional; health routes show a placeholder
@@ -270,8 +271,9 @@ type Handler struct {
 	tmpls                   map[string]*template.Template // one template set per page
 	store                   Store
 	runner                  Runner
-	previewer               Previewer       // optional; /preview returns placeholder when nil
-	seriesFiler             SeriesFiler     // optional; /api/series/{id}/assign returns 503 when nil
+	previewer               Previewer   // optional; /preview returns placeholder when nil
+	seriesFiler             SeriesFiler // optional; /api/series/{id}/assign returns 503 when nil
+	lockFiling              func() func()
 	refiler                 SeriesRefiler   // optional; /api/series/{id}/refile returns 503 when nil
 	recycleBin              *recyclebin.Bin // optional; per-chapter remove returns 503 when nil
 	browseRoots             []string        // allowlist for /api/browse (injected; tests can override)
@@ -307,6 +309,7 @@ func NewHandler(opts HandlerOpts) *Handler {
 		runner:                  opts.Runner,
 		previewer:               opts.Previewer,
 		seriesFiler:             opts.SeriesFiler,
+		lockFiling:              opts.LockFiling,
 		refiler:                 opts.Refiler,
 		recycleBin:              opts.RecycleBin,
 		browseRoots:             browseRoots,
@@ -669,13 +672,6 @@ func templateFuncs() template.FuncMap {
 
 // ---- page data types ----
 
-type pageData struct {
-	Page  string
-	Items interface{}
-	Flash string
-	Error string
-}
-
 // seriesPageData is passed to templates/series.html so the per-row
 // reclassify dropdown can list every Library Binding the operator has
 // configured. Before v2 the dropdown was the closed ContentType enum
@@ -975,7 +971,24 @@ func (h *Handler) pageUnmatched(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	h.render(w, "unmatched.html", pageData{Page: "unmatched", Items: list})
+	data := struct {
+		Page      string
+		Items     []model.Series
+		Bindings  []model.Binding
+		BindError bool
+	}{Page: "unmatched", Items: list}
+	if len(list) != 0 {
+		bindings, err := h.store.ListBindings()
+		data.BindError = err != nil
+		if err == nil {
+			for _, binding := range bindings {
+				if strings.TrimSpace(binding.LibraryRoot) != "" {
+					data.Bindings = append(data.Bindings, binding)
+				}
+			}
+		}
+	}
+	h.render(w, "unmatched.html", data)
 }
 
 // activityPageSize is the fixed rows-per-page for the Activity page.
@@ -2266,6 +2279,10 @@ func (h *Handler) apiReclassify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.SetSeriesManualBinding(id, override); err != nil {
+		if errors.Is(err, store.ErrAssignmentRecovery) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -2410,6 +2427,10 @@ func (h *Handler) apiReclassifyBulk(w http.ResponseWriter, r *http.Request) {
 				override = &v
 			}
 			if err := h.store.SetSeriesManualBinding(seriesID, override); err != nil {
+				if errors.Is(err, store.ErrAssignmentRecovery) {
+					http.Error(w, err.Error(), http.StatusConflict)
+					return
+				}
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
@@ -2457,16 +2478,15 @@ func (h *Handler) apiReclassifyBulk(w http.ResponseWriter, r *http.Request) {
 
 // apiAssign handles POST /api/series/{id}/assign.
 //
-// It classifies the series to the given type, writes the override to the
-// classification cache, files the series immediately, and triggers a Kavita
-// scan — all in one click from the Unmatched page.
+// It files into the selected saved local binding, then persists the
+// assignment before returning the empty fragment that removes the row.
 //
 // On success it returns an empty 200 body: the HTMX target row is swapped out
 // (deleted) by the caller's hx-swap="outerHTML" pointing at an empty response,
 // which removes the row from the Unmatched table without a full page reload.
 //
 // Returns 503 when the SeriesFiler is not configured (minimal test setups).
-// Returns 400 on invalid id or unknown type.
+// A legacy type-only form is rejected rather than inferring a binding.
 func (h *Handler) apiAssign(w http.ResponseWriter, r *http.Request) {
 	if h.seriesFiler == nil {
 		http.Error(w, "series filer not configured", http.StatusServiceUnavailable)
@@ -2475,7 +2495,7 @@ func (h *Handler) apiAssign(w http.ResponseWriter, r *http.Request) {
 
 	idStr := r.PathValue("id")
 	id, err := strconv.ParseInt(idStr, 10, 64)
-	if err != nil {
+	if err != nil || id <= 0 {
 		http.Error(w, "invalid id", http.StatusBadRequest)
 		return
 	}
@@ -2484,20 +2504,25 @@ func (h *Handler) apiAssign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
-	typeStr := r.FormValue("type")
-	ct := model.ContentType(typeStr)
-	if ct != model.TypeManga && ct != model.TypeManhwa && ct != model.TypeManhua {
-		http.Error(w, "invalid type", http.StatusBadRequest)
+	bindingID, err := strconv.ParseInt(r.PostForm.Get("binding_id"), 10, 64)
+	if err != nil || bindingID <= 0 {
+		http.Error(w, "choose a saved binding", http.StatusBadRequest)
 		return
 	}
 
-	if err := h.seriesFiler.FileOne(r.Context(), id, ct); err != nil {
-		// Surface as 404 if the series doesn't exist, else 500.
-		if errors.Is(err, sql.ErrNoRows) {
+	if err := h.seriesFiler.AssignOne(r.Context(), id, bindingID, r.PostForm.Get("confirm_recovery") == "true"); err != nil {
+		switch {
+		case errors.Is(err, poller.ErrBindingUnavailable), errors.Is(err, poller.ErrNotUnmatched), errors.Is(err, poller.ErrAssignmentRecovery):
+			http.Error(w, err.Error(), http.StatusConflict)
+		case errors.Is(err, sql.ErrNoRows):
 			http.Error(w, "series not found", http.StatusNotFound)
-			return
+		case errors.Is(err, poller.ErrAssignmentUnavailable):
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		case errors.Is(err, poller.ErrAssignmentPlacement), errors.Is(err, poller.ErrAssignmentSave):
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		default:
+			http.Error(w, "could not load assignment data; reload and try again", http.StatusInternalServerError)
 		}
-		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 

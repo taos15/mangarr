@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -119,10 +120,8 @@ CREATE TABLE IF NOT EXISTS classification_cache (
 // row's mutable view-model columns (title, source, status, chapter_count,
 // updated_at). It deliberately does NOT touch:
 //
-//   - type — Scanner.ScanAll passes empty Type; the FileOne manual-classify
-//     path writes type via SetSeriesType, and we must not silently erase
-//     that on the next poll tick. Insert still seeds type=in.Type on fresh
-//     rows so a caller can populate it on first observation.
+//   - type — retained legacy data; Scanner.ScanAll passes empty Type and
+//     must not erase it. Insert still seeds type=in.Type on fresh rows.
 //   - manual_binding_id — same rationale, written by SetSeriesManualBinding
 //     and read by the classifier at step 0. The ON CONFLICT clause leaves
 //     it untouched so a persisted override survives every poll.
@@ -132,7 +131,10 @@ INSERT INTO series (title, source_path, source, type, status, chapter_count, upd
 VALUES (?,?,?,?,?,?,CURRENT_TIMESTAMP)
 ON CONFLICT(source_path) DO UPDATE SET
   title=excluded.title, source=excluded.source,
-  status=excluded.status, chapter_count=excluded.chapter_count, updated_at=CURRENT_TIMESTAMP`,
+  status=CASE WHEN assignment_recovery_root<>'' THEN series.status
+    WHEN excluded.status='pending' AND series.manual_binding_id IS NOT NULL AND series.status IN ('filed','conflict') THEN series.status
+    ELSE excluded.status END,
+  chapter_count=excluded.chapter_count, updated_at=CURRENT_TIMESTAMP`,
 		in.Title, in.SourcePath, in.Source, string(in.Type), string(in.Status), in.ChapterCount)
 	if err != nil {
 		return 0, err
@@ -153,8 +155,8 @@ func (s *Store) GetSeriesByPath(path string) (model.Series, error) {
 	var m model.Series
 	var typ, status string
 	var manual, current sql.NullInt64
-	err := s.db.QueryRow(`SELECT id,title,source,type,status,chapter_count,manual_binding_id,current_binding_id FROM series WHERE source_path=?`, path).
-		Scan(&m.ID, &m.Title, &m.Source, &typ, &status, &m.ChapterCount, &manual, &current)
+	err := s.db.QueryRow(`SELECT id,title,source,type,status,chapter_count,manual_binding_id,current_binding_id,assignment_recovery_root FROM series WHERE source_path=?`, path).
+		Scan(&m.ID, &m.Title, &m.Source, &typ, &status, &m.ChapterCount, &manual, &current, &m.AssignmentRecoveryRoot)
 	m.SourcePath, m.Type, m.Status = path, model.ContentType(typ), model.Status(status)
 	if manual.Valid {
 		v := manual.Int64
@@ -173,8 +175,8 @@ func (s *Store) GetSeriesByID(id int64) (model.Series, error) {
 	var m model.Series
 	var typ, status string
 	var manual, current sql.NullInt64
-	err := s.db.QueryRow(`SELECT id,title,source_path,source,type,status,chapter_count,manual_binding_id,current_binding_id FROM series WHERE id=?`, id).
-		Scan(&m.ID, &m.Title, &m.SourcePath, &m.Source, &typ, &status, &m.ChapterCount, &manual, &current)
+	err := s.db.QueryRow(`SELECT id,title,source_path,source,type,status,chapter_count,manual_binding_id,current_binding_id,assignment_recovery_root FROM series WHERE id=?`, id).
+		Scan(&m.ID, &m.Title, &m.SourcePath, &m.Source, &typ, &status, &m.ChapterCount, &manual, &current, &m.AssignmentRecoveryRoot)
 	m.Type, m.Status = model.ContentType(typ), model.Status(status)
 	if manual.Valid {
 		v := manual.Int64
@@ -339,7 +341,7 @@ func applySettingsDefaults(s *model.Settings) {
 
 // ListUnmatched returns all series with StatusUnmatched.
 func (s *Store) ListUnmatched() ([]model.Series, error) {
-	rows, err := s.db.Query(`SELECT id,title,source_path,source,type,status,chapter_count,manual_binding_id,current_binding_id FROM series WHERE status=? ORDER BY title`, string(model.StatusUnmatched))
+	rows, err := s.db.Query(`SELECT id,title,source_path,source,type,status,chapter_count,manual_binding_id,current_binding_id,assignment_recovery_root FROM series WHERE status=? ORDER BY title`, string(model.StatusUnmatched))
 	if err != nil {
 		return nil, err
 	}
@@ -349,7 +351,7 @@ func (s *Store) ListUnmatched() ([]model.Series, error) {
 		var m model.Series
 		var typ, status string
 		var manual, current sql.NullInt64
-		if err := rows.Scan(&m.ID, &m.Title, &m.SourcePath, &m.Source, &typ, &status, &m.ChapterCount, &manual, &current); err != nil {
+		if err := rows.Scan(&m.ID, &m.Title, &m.SourcePath, &m.Source, &typ, &status, &m.ChapterCount, &manual, &current, &m.AssignmentRecoveryRoot); err != nil {
 			return nil, err
 		}
 		m.Type, m.Status = model.ContentType(typ), model.Status(status)
@@ -406,19 +408,46 @@ func (s *Store) ListActivity(limit int) ([]model.ActivityEntry, error) {
 	return out, rows.Err()
 }
 
-// SetSeriesType updates the type and status for a series, used when a user
-// manually assigns a type via the web UI. Status is set to StatusPending so
-// the next RunOnce will attempt to file it.
-//
-// Deprecated under v2 Library Bindings — the classifier no longer reads
-// series.type. Kept only for the poller's FileOne path which still
-// writes a ContentType on successful manual file. Web reclassify now
-// goes through SetSeriesManualBinding.
-func (s *Store) SetSeriesType(id int64, ct model.ContentType) error {
-	_, err := s.db.Exec(`UPDATE series SET type=?, status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-		string(ct), string(model.StatusPending), id)
-	return err
+// BeginSeriesAssignment records the recovery destination before touching files.
+// It does not change the manual choice, current destination, or status.
+func (s *Store) BeginSeriesAssignment(id int64, previousRoot string, binding model.Binding) error {
+	res, err := s.db.Exec(`UPDATE series SET assignment_recovery_root=?
+WHERE id=? AND status=? AND assignment_recovery_root=? AND EXISTS
+ (SELECT 1 FROM bindings WHERE id=? AND library_root=? AND kavita_lib_id=?)`,
+		binding.LibraryRoot, id, string(model.StatusUnmatched), previousRoot, binding.ID, binding.LibraryRoot, binding.KavitaLibID)
+	return assignmentChanged(res, err)
 }
+
+// SaveSeriesAssignment commits a successfully placed Unmatched assignment in
+// one statement. Reject a deleted series, a changed status, or a binding whose
+// destination/reader changed during placement rather than saving stale state.
+func (s *Store) SaveSeriesAssignment(id int64, binding model.Binding, status model.Status) error {
+	if binding.ID <= 0 || strings.TrimSpace(binding.LibraryRoot) == "" || (status != model.StatusFiled && status != model.StatusConflict) {
+		return fmt.Errorf("invalid assignment result")
+	}
+	res, err := s.db.Exec(`UPDATE series SET manual_binding_id=?, current_binding_id=?, status=?, assignment_recovery_root='', missing_since=NULL, updated_at=CURRENT_TIMESTAMP
+WHERE id=? AND status=? AND assignment_recovery_root=? AND EXISTS (SELECT 1 FROM bindings WHERE id=? AND library_root=? AND kavita_lib_id=?)`,
+		binding.ID, binding.ID, string(status), id, string(model.StatusUnmatched), binding.LibraryRoot, binding.ID, binding.LibraryRoot, binding.KavitaLibID)
+	return assignmentChanged(res, err)
+}
+
+func assignmentChanged(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return fmt.Errorf("series or binding changed during assignment")
+	}
+	return nil
+}
+
+// ErrAssignmentRecovery means an interrupted assignment must be reconciled
+// before a different manual route can be saved.
+var ErrAssignmentRecovery = errors.New("resolve the interrupted assignment on Unmatched before reclassifying")
 
 // SetSeriesManualBinding writes (or clears, when bindingID is nil) the
 // user-set override the v2 classifier reads at step 0 of its six-step
@@ -438,9 +467,26 @@ func (s *Store) SetSeriesManualBinding(id int64, bindingID *int64) error {
 		}
 		arg = *bindingID
 	}
-	_, err := s.db.Exec(`UPDATE series SET manual_binding_id=?, status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
+	res, err := s.db.Exec(`UPDATE series SET manual_binding_id=?, status=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND assignment_recovery_root=''`,
 		arg, string(model.StatusPending), id)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 0 {
+		return err
+	}
+	var recoveryRoot string
+	err = s.db.QueryRow(`SELECT assignment_recovery_root FROM series WHERE id=?`, id).Scan(&recoveryRoot)
+	if err == sql.ErrNoRows {
+		return nil // Preserve the existing missing-row behavior.
+	}
+	if err != nil {
+		return err
+	}
+	// The conditional update did not take effect. Do not acknowledge a write
+	// even if an in-flight assignment finished before the follow-up read.
+	return ErrAssignmentRecovery
 }
 
 // MarkUnmatched flips the existing series row to StatusUnmatched. Called
@@ -453,7 +499,7 @@ func (s *Store) SetSeriesManualBinding(id int64, bindingID *int64) error {
 // exist (shouldn't happen in normal flow), the UPDATE silently no-ops.
 func (s *Store) MarkUnmatched(series model.Series) error {
 	_, err := s.db.Exec(
-		`UPDATE series SET status=?, updated_at=CURRENT_TIMESTAMP WHERE source_path=?`,
+		`UPDATE series SET status=?, updated_at=CURRENT_TIMESTAMP WHERE source_path=? AND assignment_recovery_root=''`,
 		string(model.StatusUnmatched), series.SourcePath,
 	)
 	return err
@@ -701,7 +747,8 @@ type SeriesLite struct {
 // ListSeriesLite returns id, source_path, status, missing_since for every
 // series. Cheap projection used by the reconcile pass.
 func (s *Store) ListSeriesLite() ([]SeriesLite, error) {
-	rows, err := s.db.Query(`SELECT id,source_path,status,missing_since FROM series`)
+	// Unfinished assignments stay actionable even if a move emptied the source.
+	rows, err := s.db.Query(`SELECT id,source_path,status,missing_since FROM series WHERE assignment_recovery_root=''`)
 	if err != nil {
 		return nil, err
 	}
@@ -740,7 +787,7 @@ func (s *Store) SetSeriesMissingSince(id int64, t *time.Time) error {
 
 // SetSeriesStatus updates series.status.
 func (s *Store) SetSeriesStatus(id int64, st model.Status) error {
-	_, err := s.db.Exec(`UPDATE series SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, string(st), id)
+	_, err := s.db.Exec(`UPDATE series SET status=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND assignment_recovery_root=''`, string(st), id)
 	return err
 }
 

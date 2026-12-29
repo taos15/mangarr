@@ -81,6 +81,9 @@ func (h *Handler) apiSeriesDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid id", http.StatusBadRequest)
 		return
 	}
+	if h.lockFiling != nil {
+		defer h.lockFiling()()
+	}
 	series, err := h.store.GetSeriesByID(id)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Redirect(w, r, "/series", http.StatusSeeOther) // already gone
@@ -88,6 +91,10 @@ func (h *Handler) apiSeriesDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		http.Error(w, "get series: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if series.AssignmentRecoveryRoot != "" {
+		http.Error(w, "resolve the interrupted assignment on Unmatched before deleting this series", http.StatusConflict)
 		return
 	}
 	deletedFiles := r.FormValue("delete_files") == "true"
@@ -124,6 +131,9 @@ func (h *Handler) apiSeriesRestore(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "invalid id", http.StatusBadRequest)
 		return
+	}
+	if h.lockFiling != nil {
+		defer h.lockFiling()()
 	}
 	if err := h.store.SetSeriesMissingSince(id, nil); err != nil {
 		http.Error(w, "restore (clear missing_since): "+err.Error(), http.StatusInternalServerError)

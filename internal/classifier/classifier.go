@@ -125,7 +125,7 @@ const (
 	// fallback routed to Settings.DefaultBindingID.
 	ViaDefaultBinding = "default-binding"
 
-	// ViaManual is the literal Via value when the poller's FileOne
+	// ViaManual is the literal Via value when the poller's AssignOne
 	// surface (manual classify-from-Unmatched) records an activity entry.
 	// Keeps the activity log Via column populated for user-driven routes.
 	ViaManual = "manual"

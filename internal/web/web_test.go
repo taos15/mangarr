@@ -35,8 +35,6 @@ type fakeStore struct {
 	activity  []model.ActivityEntry
 	settings  model.Settings
 	saveErr   error
-	// track SetSeriesType calls
-	setTypeCalls []setTypeCall
 	// track SetSeriesManualBinding calls (v2 reclassify)
 	setManualBindingCalls []setManualBindingCall
 	// Plan B: v2 data model
@@ -74,11 +72,6 @@ type fakeStore struct {
 type bulkStatusCall struct {
 	id     int64
 	status model.BulkJobStatus
-}
-
-type setTypeCall struct {
-	id int64
-	ct model.ContentType
 }
 
 type setManualBindingCall struct {
@@ -135,19 +128,8 @@ func (f *fakeStore) ListActivityFiltered(flt model.ActivityFilter) (model.Activi
 	}
 	return model.ActivityPage{Items: matched, Total: total}, nil
 }
-func (f *fakeStore) GetSettings() (model.Settings, error)     { return f.settings, nil }
-func (f *fakeStore) SaveSettings(s model.Settings) error      { f.settings = s; return f.saveErr }
-func (f *fakeStore) SetSeriesType(id int64, ct model.ContentType) error {
-	f.setTypeCalls = append(f.setTypeCalls, setTypeCall{id, ct})
-	// Update in-place so apiReclassify can re-fetch the updated row.
-	for i := range f.series {
-		if f.series[i].ID == id {
-			f.series[i].Type = ct
-			f.series[i].Status = model.StatusPending
-		}
-	}
-	return nil
-}
+func (f *fakeStore) GetSettings() (model.Settings, error) { return f.settings, nil }
+func (f *fakeStore) SaveSettings(s model.Settings) error  { f.settings = s; return f.saveErr }
 func (f *fakeStore) SetSeriesManualBinding(id int64, bindingID *int64) error {
 	f.setManualBindingCalls = append(f.setManualBindingCalls, setManualBindingCall{id, bindingID})
 	for i := range f.series {
@@ -566,19 +548,19 @@ type fakeRunner struct{ called int }
 
 func (r *fakeRunner) RunOnce(_ context.Context) error { r.called++; return nil }
 
-// fakeSeriesFiler records FileOne calls and optionally returns an error.
+// fakeSeriesFiler records AssignOne calls and optionally returns an error.
 type fakeSeriesFiler struct {
-	calls []fileOneCall
+	calls []assignOneCall
 	err   error
 }
 
-type fileOneCall struct {
-	seriesID int64
-	ct       model.ContentType
+type assignOneCall struct {
+	seriesID  int64
+	bindingID int64
 }
 
-func (f *fakeSeriesFiler) FileOne(ctx context.Context, seriesID int64, ct model.ContentType) error {
-	f.calls = append(f.calls, fileOneCall{seriesID, ct})
+func (f *fakeSeriesFiler) AssignOne(ctx context.Context, seriesID, bindingID int64, recoveryConfirmed bool) error {
+	f.calls = append(f.calls, assignOneCall{seriesID, bindingID})
 	return f.err
 }
 
@@ -1353,7 +1335,7 @@ func TestSaveSettingsRoundTripsStallDetectorFields(t *testing.T) {
 	h, st, _ := newTestHandler()
 	form := url.Values{
 		// Required-shape sibling fields so the rename-scheme validator passes.
-		"file_mode":    {"copy"},
+		"file_mode":     {"copy"},
 		"rename_scheme": {"{series}/{series} - Ch.{chapter}.cbz"},
 		"poll_minutes":  {"60"},
 		// Stall-detector knobs under test.
@@ -1384,7 +1366,7 @@ func TestSaveSettingsRoundTripsStallDetectorFields(t *testing.T) {
 	// Also verify the boolean reverts to false when the checkbox is absent
 	// (unchecked checkboxes are not submitted in HTML forms).
 	form2 := url.Values{
-		"file_mode":    {"copy"},
+		"file_mode":     {"copy"},
 		"rename_scheme": {"{series}/{series} - Ch.{chapter}.cbz"},
 		"poll_minutes":  {"60"},
 		// bulk_auto_error_empty_chapters_disabled intentionally omitted.
@@ -2228,8 +2210,8 @@ type fakePreviewer struct {
 	oneErr error
 	// resolvedLibDir is returned by ResolveLibraryDir; resolveLibDirErr
 	// overrides the return error when non-nil.
-	resolvedLibDir    string
-	resolveLibDirErr  error
+	resolvedLibDir   string
+	resolveLibDirErr error
 }
 
 func (f *fakePreviewer) Preview(ctx context.Context) ([]poller.PreviewEntry, error) {
@@ -2384,11 +2366,11 @@ func newHandlerWithFilerForTest(sf *fakeSeriesFiler) (*Handler, *fakeStore) {
 	return h, st
 }
 
-func TestAPIAssignTriggersFileOne(t *testing.T) {
+func TestAPIAssignPassesLocalBindingID(t *testing.T) {
 	sf := &fakeSeriesFiler{}
 	h, _ := newHandlerWithFilerForTest(sf)
 
-	form := url.Values{"type": {"Manga"}}
+	form := url.Values{"binding_id": {"17"}}
 	req := httptest.NewRequest(http.MethodPost, "/api/series/1/assign",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2399,10 +2381,10 @@ func TestAPIAssignTriggersFileOne(t *testing.T) {
 		t.Fatalf("want 200, got %d; body: %s", rr.Code, rr.Body.String())
 	}
 	if len(sf.calls) != 1 {
-		t.Fatalf("expected 1 FileOne call, got %d", len(sf.calls))
+		t.Fatalf("expected 1 AssignOne call, got %d", len(sf.calls))
 	}
-	if sf.calls[0].seriesID != 1 || sf.calls[0].ct != model.TypeManga {
-		t.Fatalf("expected FileOne(1, Manga), got %+v", sf.calls[0])
+	if sf.calls[0].seriesID != 1 || sf.calls[0].bindingID != 17 {
+		t.Fatalf("expected AssignOne(1, 17), got %+v", sf.calls[0])
 	}
 }
 
@@ -2410,7 +2392,7 @@ func TestAPIAssignReturnsEmptyFragment(t *testing.T) {
 	sf := &fakeSeriesFiler{}
 	h, _ := newHandlerWithFilerForTest(sf)
 
-	form := url.Values{"type": {"Manhwa"}}
+	form := url.Values{"binding_id": {"7"}}
 	req := httptest.NewRequest(http.MethodPost, "/api/series/1/assign",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2426,11 +2408,11 @@ func TestAPIAssignReturnsEmptyFragment(t *testing.T) {
 	}
 }
 
-func TestAPIAssignRejectsBadType(t *testing.T) {
+func TestAPIAssignRejectsBadBinding(t *testing.T) {
 	sf := &fakeSeriesFiler{}
 	h, _ := newHandlerWithFilerForTest(sf)
 
-	form := url.Values{"type": {"Whatever"}}
+	form := url.Values{"binding_id": {"0"}}
 	req := httptest.NewRequest(http.MethodPost, "/api/series/1/assign",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2441,7 +2423,7 @@ func TestAPIAssignRejectsBadType(t *testing.T) {
 		t.Fatalf("want 400, got %d; body: %s", rr.Code, rr.Body.String())
 	}
 	if len(sf.calls) != 0 {
-		t.Fatalf("FileOne must not be called on invalid type, got %d calls", len(sf.calls))
+		t.Fatalf("AssignOne must not be called on invalid binding, got %d calls", len(sf.calls))
 	}
 }
 
@@ -2455,7 +2437,7 @@ func TestAPIAssignWithoutFilerReturns503(t *testing.T) {
 	}
 	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
 
-	form := url.Values{"type": {"Manga"}}
+	form := url.Values{"binding_id": {"7"}}
 	req := httptest.NewRequest(http.MethodPost, "/api/series/1/assign",
 		strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2464,6 +2446,34 @@ func TestAPIAssignWithoutFilerReturns503(t *testing.T) {
 
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("want 503, got %d; body: %s", rr.Code, rr.Body.String())
+	}
+}
+
+type unmatchedBindingsErrorStore struct{ fakeStore }
+
+func (s *unmatchedBindingsErrorStore) ListBindings() ([]model.Binding, error) {
+	return []model.Binding{{ID: 9, Name: "Partial result", LibraryRoot: "/unused"}}, errors.New("load failed")
+}
+
+func TestUnmatchedBindingSetupAndReadFailure(t *testing.T) {
+	item := model.Series{ID: 1, Title: "Fixture", Status: model.StatusUnmatched}
+	for _, tc := range []struct {
+		name  string
+		store Store
+		want  string
+	}{
+		{"no bindings", &fakeStore{series: []model.Series{item}}, "Save a library binding"},
+		{"binding read error", &unmatchedBindingsErrorStore{fakeStore{series: []model.Series{item}}}, "Could not load saved bindings"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHandler(HandlerOpts{Store: tc.store})
+			res := httptest.NewRecorder()
+			h.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/unmatched", nil))
+			body := res.Body.String()
+			if res.Code != http.StatusOK || !strings.Contains(body, tc.want) || !strings.Contains(body, `id="unmatched-1"`) || strings.Contains(body, `name="binding_id"`) || strings.Contains(body, "Partial result") {
+				t.Fatalf("unexpected Unmatched state, status %d", res.Code)
+			}
+		})
 	}
 }
 
@@ -2723,10 +2733,10 @@ func TestSaveSettingsFormPostUpdatesDownloadRoots(t *testing.T) {
 	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
 
 	form := url.Values{
-		"file_mode":      {"hardlink"},
-		"rename_scheme":  {"{series}/{series} - Ch.{chapter}.cbz"},
-		"poll_minutes":   {"15"},
-		"download_root":  {"/media/Downloads/suwayomi", "/media/Downloads/tranga", ""}, // empty dropped
+		"file_mode":     {"hardlink"},
+		"rename_scheme": {"{series}/{series} - Ch.{chapter}.cbz"},
+		"poll_minutes":  {"15"},
+		"download_root": {"/media/Downloads/suwayomi", "/media/Downloads/tranga", ""}, // empty dropped
 	}
 	req := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

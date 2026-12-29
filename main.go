@@ -184,31 +184,20 @@ func main() {
 	// filer.Filer has:    File(series string, srcDir string, dstRoot string) error
 	filerAdpt := &filerAdapter{inner: filr, settings: st}
 
-	// ---- build LibraryIDs map from Settings ----
-	libIDs := settings.KavitaLibIDsByType
-	if libIDs == nil {
-		libIDs = map[model.ContentType]int64{}
-	}
-
 	// ---- poller ----
 	p := &poller.Poller{
 		Scanner:    scanAdapter,
 		Classifier: clf,
 		Filer:      filerAdpt,
-		Kavita:     kavitaClient,
 		// store.Store.MarkUnmatched satisfies poller.UnmatchedSink directly.
 		Unmatched: st,
 		// store.Store.AddActivity satisfies poller.ActivityWriter directly.
-		Activity: st,
-		Metrics:  metricsReg,
-		// store.Store satisfies poller.Cache, poller.SeriesStore, and
-		// poller.BindingLister directly.
-		Cache:        st,
-		Store:        st,
-		Bindings:     st,
-		LibraryRoots: settings.LibraryRoots,
-		LibraryIDs:   libIDs,
-		RecycleBin:   bin,
+		Activity:    st,
+		Metrics:     metricsReg,
+		Store:       st,
+		Bindings:    st,
+		Assignments: st,
+		RecycleBin:  bin,
 
 		// Library Map (Plan B) — fresh-per-call Suwayomi client built off
 		// the current Settings on every tick. nil-safe if the user
@@ -217,6 +206,9 @@ func main() {
 		SuwayomiCache:  suwayomiCache,
 		SuwayomiClient: newSuwayomiClient,
 		Settings:       st,
+	}
+	if settings.KavitaBaseURL != "" && settings.KavitaAPIKey != "" {
+		p.Kavita = kavitaClient
 	}
 
 	// ---- backup function (closure over db and config) ----
@@ -327,6 +319,7 @@ func main() {
 		Store:                   st,
 		Runner:                  p,
 		SeriesFiler:             p,
+		LockFiling:              p.LockFiling,
 		Refiler:                 p,
 		TaskReg:                 reg,
 		HealthReg:               healthReg,

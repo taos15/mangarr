@@ -31,6 +31,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gavinmcfall/mangarr/internal/classifier"
@@ -96,20 +97,14 @@ type MetricsSink interface {
 	SetPollerLastRun(t time.Time)
 }
 
-// Cache backs the per-title classification override used by FileOne.
-type Cache interface {
-	CacheClassification(title string, ct model.ContentType) error
-}
-
-// SeriesStore is the subset of store.Store that FileOne needs for series
-// lookup and type update. The Preview path also queries by source_path so
+// SeriesStore is the subset of store.Store used by the poller.
+// The Preview path also queries by source_path so
 // it can enrich Scanner output (which builds fresh in-memory rows from
 // disk and so never carries DB-side fields like ManualBindingID) with the
 // persisted manual-override the operator set via the Series-page UI.
 type SeriesStore interface {
 	GetSeriesByID(id int64) (model.Series, error)
 	GetSeriesByPath(path string) (model.Series, error)
-	SetSeriesType(id int64, ct model.ContentType) error
 	// SetSeriesCurrentBinding records the binding the auto-classifier
 	// resolved this series to at the most recent successful file, or
 	// clears it on Unmatched. /series reads this to render the visible
@@ -174,15 +169,12 @@ type Poller struct {
 	// and resolves Decision.BindingID against it.
 	Bindings BindingLister
 
-	Cache Cache       // optional; used by FileOne to persist manual type overrides
-	Store SeriesStore // optional; used by FileOne to load and update series
+	Store       SeriesStore
+	Assignments AssignmentWriter
 
-	// v1 ContentType→destination maps. Used by FileOne (manual classify
-	// from Unmatched) only; RunOnce uses Bindings instead. These remain
-	// until the deprecated v1 Settings fields are dropped one release
-	// after Plan A; the manual-classify UI still routes by ContentType.
-	LibraryRoots map[model.ContentType]string
-	LibraryIDs   map[model.ContentType]int64
+	// Keep immediate assignments, refiles and scan-driven writes from
+	// racing each other's file placement and series-state updates.
+	filingMu sync.Mutex
 
 	RecycleBin *recyclebin.Bin // optional; GC is called at end of each RunOnce tick
 
@@ -191,6 +183,13 @@ type Poller struct {
 	SuwayomiCache  *suwayomi.PathCache
 	SuwayomiClient SuwayomiClientFactory
 	Settings       SettingsProvider
+}
+
+// LockFiling coordinates web operations that remove or restore series files
+// with the placement paths. The returned function releases the lock.
+func (p *Poller) LockFiling() func() {
+	p.filingMu.Lock()
+	return p.filingMu.Unlock
 }
 
 // RunOnce performs one complete scan→classify→file→scan pass.
@@ -210,6 +209,11 @@ type Poller struct {
 // scan-triggered / error) AFTER the action completes — never before —
 // so a mid-tick crash cannot produce a phantom success entry.
 func (p *Poller) RunOnce(ctx context.Context) error {
+	p.filingMu.Lock()
+	defer p.filingMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Library Map (Plan B): refresh the Suwayomi path cache at the top
 	// of every tick before classification consumes it.
 	p.refreshSuwayomiCache(ctx)
@@ -257,9 +261,8 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 	for _, s := range series {
 		// Persist the discovered series first so the Series page reflects
 		// EVERY title the scanner finds — not just the unmatched ones.
-		// The upfront upsert lands the row at StatusPending; MarkUnmatched
-		// later flips status on the failure branch via a status-only
-		// UPDATE so there's no double-write.
+		// The upsert normally starts at pending, but keeps a manual filing
+		// result or an outstanding assignment recovery intact.
 		s.Status = model.StatusPending
 		sid, err := p.Unmatched.UpsertSeries(s)
 		if err != nil {
@@ -279,8 +282,19 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 		// DB-side fields like ManualBindingID. Pull the persisted override
 		// from the row we just upserted so the classifier's step 0 fires
 		// on poll-driven routing — without this, an operator-set override
-		// would only take effect after a UI-triggered FileOne.
-		s.ManualBindingID = p.resolveManualOverride(s)
+		// would not take effect in a normal scan.
+		if p.Store != nil {
+			persisted, err := p.Store.GetSeriesByPath(s.SourcePath)
+			if err != nil {
+				p.recordActivityVia(s.Title, model.ActionError, "", fmt.Sprintf("load series state: %v", err))
+				continue
+			}
+			if persisted.AssignmentRecoveryRoot != "" {
+				continue // Never route remaining files around an interrupted assignment.
+			}
+			s.ManualBindingID = persisted.ManualBindingID
+			s.Status = persisted.Status
+		}
 
 		// Persist the Suwayomi manga id for this series (durable join key for
 		// the Library page). Best-effort: a cache miss leaves manga_id NULL and
@@ -370,7 +384,7 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 		// library per tick, gated on SUCCESS so a transient failure can
 		// be retried by the next same-binding series in this tick).
 		// KavitaLibID == 0 means "no Kavita scan needed" — skip silently.
-		if binding.KavitaLibID != 0 && !scanned[binding.KavitaLibID] {
+		if p.Kavita != nil && binding.KavitaLibID != 0 && !scanned[binding.KavitaLibID] {
 			if err := p.Kavita.ScanLibrary(binding.KavitaLibID); err != nil {
 				p.recordActivityVia(s.Title, model.ActionError, d.Via,
 					fmt.Sprintf("kavita scan library %d: %v", binding.KavitaLibID, err))
@@ -498,6 +512,15 @@ func (p *Poller) recordActivityVia(title string, action model.ActivityAction, vi
 // The files that did NOT conflict have already been filed by the time this
 // runs, so callers continue with binding + Kavita scan as for a success.
 func (p *Poller) recordConflicts(s model.Series, via string, ce *filer.ConflictError) {
+	p.logConflicts(s.Title, via, ce)
+	if p.Store != nil && s.ID != 0 {
+		_ = p.Store.SetSeriesStatus(s.ID, model.StatusConflict)
+	}
+}
+
+// logConflicts records the outcome without touching the series row, so an
+// immediate assignment can save its status and binding IDs atomically.
+func (p *Poller) logConflicts(title, via string, ce *filer.ConflictError) {
 	const maxNamed = 5
 	names := make([]string, 0, maxNamed)
 	for i, c := range ce.Conflicts {
@@ -511,84 +534,10 @@ func (p *Poller) recordConflicts(s model.Series, via string, ce *filer.ConflictE
 	if extra := len(ce.Conflicts) - maxNamed; extra > 0 {
 		detail += fmt.Sprintf(" (+%d more)", extra)
 	}
-	p.recordActivityVia(s.Title, model.ActionConflict, via, detail)
-	if p.Store != nil && s.ID != 0 {
-		_ = p.Store.SetSeriesStatus(s.ID, model.StatusConflict)
-	}
+	p.recordActivityVia(title, model.ActionConflict, via, detail)
 	if p.Metrics != nil {
 		p.Metrics.IncFileConflict()
 	}
-}
-
-// FileOne applies the classify-and-file pipeline to a single series
-// identified by its primary key (seriesID) and an explicitly supplied
-// ContentType (ct).
-//
-// Unlike RunOnce, FileOne does NOT call the classifier — the type is
-// given directly by the caller (user intent from the Unmatched page).
-// It still uses the v1 LibraryRoots/LibraryIDs maps (manually-set
-// ContentType → destination); migrating this surface to v2 bindings is
-// deferred until the deprecated v1 Settings fields are dropped one
-// release after Plan A.
-//
-// Activity entries are written with Via = classifier.ViaManual so the
-// activity log column distinguishes user-driven routes from automatic
-// classifier decisions.
-func (p *Poller) FileOne(ctx context.Context, seriesID int64, ct model.ContentType) error {
-	if p.Store == nil {
-		return fmt.Errorf("FileOne: Store not configured")
-	}
-
-	series, err := p.Store.GetSeriesByID(seriesID)
-	if err != nil {
-		return fmt.Errorf("FileOne: load series %d: %w", seriesID, err)
-	}
-
-	if p.Cache != nil {
-		if err := p.Cache.CacheClassification(series.Title, ct); err != nil {
-			log.Printf("poller: FileOne: cache write for %q failed (continuing): %v", series.Title, err)
-		}
-	}
-
-	if err := p.Store.SetSeriesType(seriesID, ct); err != nil {
-		p.recordActivityVia(series.Title, model.ActionError, classifier.ViaManual,
-			fmt.Sprintf("FileOne: set series type: %v", err))
-		return fmt.Errorf("FileOne: set series type: %w", err)
-	}
-	series.Type = ct
-
-	root, ok := p.LibraryRoots[ct]
-	if !ok || root == "" {
-		msg := fmt.Sprintf("type %s has no configured library root — check Settings", ct)
-		p.recordActivityVia(series.Title, model.ActionError, classifier.ViaManual, msg)
-		return fmt.Errorf("FileOne: %s", msg)
-	}
-
-	if err := p.Filer.File(series, root); err != nil {
-		var ce *filer.ConflictError
-		if !errors.As(err, &ce) {
-			p.recordActivityVia(series.Title, model.ActionError, classifier.ViaManual,
-				fmt.Sprintf("file: %v", err))
-			return fmt.Errorf("FileOne: filer: %w", err)
-		}
-		p.recordConflicts(series, classifier.ViaManual, ce)
-	}
-	p.recordActivityVia(series.Title, model.ActionFiled, classifier.ViaManual,
-		fmt.Sprintf("filed into %s", root))
-
-	if id, ok := p.LibraryIDs[ct]; ok && id != 0 {
-		if p.Kavita != nil {
-			if err := p.Kavita.ScanLibrary(id); err != nil {
-				p.recordActivityVia(series.Title, model.ActionError, classifier.ViaManual,
-					fmt.Sprintf("kavita scan library %d: %v", id, err))
-			} else {
-				p.recordActivityVia(series.Title, model.ActionScanTriggered, classifier.ViaManual,
-					fmt.Sprintf("library %d", id))
-			}
-		}
-	}
-
-	return nil
 }
 
 // Preview runs scanner → classifier → filer.Plan for every series, WITHOUT
@@ -637,6 +586,11 @@ func (p *Poller) previewSeries(ctx context.Context, s model.Series, bindingByID 
 		SourcePath:   s.SourcePath,
 		Source:       s.Source,
 		ChapterCount: s.ChapterCount,
+	}
+	if s.AssignmentRecoveryRoot != "" {
+		entry.Status = "misconfigured"
+		entry.Note = "Interrupted assignment; reconcile the source and destination on Unmatched."
+		return entry
 	}
 
 	manualOverride := p.resolveManualOverride(s)
@@ -718,12 +672,20 @@ func (p *Poller) PreviewOne(ctx context.Context, seriesID int64) (PreviewEntry, 
 // BindingID==0 (unmatched), the binding is missing or has no library_root, or
 // the filer fails.
 func (p *Poller) RefileOne(ctx context.Context, seriesID int64) error {
+	p.filingMu.Lock()
+	defer p.filingMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if p.Store == nil {
 		return fmt.Errorf("RefileOne: no store wired")
 	}
 	s, err := p.Store.GetSeriesByID(seriesID)
 	if err != nil {
 		return fmt.Errorf("RefileOne: series %d: %w", seriesID, err)
+	}
+	if s.AssignmentRecoveryRoot != "" {
+		return ErrAssignmentRecovery
 	}
 	bindingByID, err := p.loadBindings()
 	if err != nil {

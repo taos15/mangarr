@@ -190,6 +190,9 @@ func (h *Handler) apiSeriesChapterRemove(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "missing chapter name", http.StatusBadRequest)
 		return
 	}
+	if h.lockFiling != nil {
+		defer h.lockFiling()()
+	}
 
 	entry, err := h.previewer.PreviewOne(r.Context(), id)
 	if err != nil {
