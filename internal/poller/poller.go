@@ -638,6 +638,7 @@ func (p *Poller) previewSeries(ctx context.Context, s model.Series, bindingByID 
 		entry.ChapterPlans = plans
 	}
 
+	entry.Reason = d.Via
 	return entry
 }
 

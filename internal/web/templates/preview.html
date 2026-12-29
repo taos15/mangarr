@@ -45,6 +45,7 @@
       <th>Source</th>
       <th>Chapters</th>
       <th>Target root</th>
+      <th>Reason</th>
       <th>Plan</th>
     </tr></thead>
     <tbody>
@@ -55,6 +56,7 @@
       <td class="td-dim">{{.Source}}</td>
       <td class="td-dim">{{.ChapterCount}}</td>
       <td class="td-dim td-mono">{{.DstRoot}}</td>
+      <td class="td-dim">{{.Reason}}</td>
       <td>{{if .FileSummary}}<span class="pill pill-filed">{{.FileSummary}}</span>{{else}}<span class="td-dim">—</span>{{end}}</td>
     </tr>
     {{end}}

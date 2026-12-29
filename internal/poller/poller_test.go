@@ -709,6 +709,9 @@ func TestPreviewWalksAllSeries(t *testing.T) {
 	if got := byTitle["Berserk"].Status; got != "matched" {
 		t.Errorf("Berserk: want status=matched, got %q", got)
 	}
+	if got := byTitle["Berserk"].Reason; got != "rule:1" {
+		t.Errorf("Berserk: want classifier reason rule:1, got %q", got)
+	}
 	if got := byTitle["Unknown"].Status; got != "unmatched" {
 		t.Errorf("Unknown: want status=unmatched, got %q", got)
 	}

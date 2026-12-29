@@ -100,9 +100,9 @@ func sanitiseSuwayomiError(err error, s model.Settings) string {
 
 // parseSuwayomiOverrides walks a parsed form and assembles the override map
 // from override_category_<idx> + override_binding_<idx> pairs. Indices need
-// not be contiguous — JS may have removed rows mid-edit. Any pair with a
-// zero/empty category OR binding ID is dropped (the "Add" → "Delete"
-// lifecycle saves clean state without JS having to scrub hidden inputs).
+// not be contiguous — JS may have removed rows mid-edit. An empty category
+// or nonpositive binding ID leaves the row incomplete. Category ID 0 is
+// Suwayomi's Default category, not the placeholder.
 //
 // Plan B Task 5 changed the write target in saveSettings to
 // SuwayomiCategoryBindings (v2 — values are Library Binding IDs); this
@@ -164,7 +164,7 @@ func parseSuwayomiOverrides(form map[string][]string) map[int64]int64 {
 			continue
 		}
 		catID, err := strconv.ParseInt(strings.TrimSpace(cats[idx]), 10, 64)
-		if err != nil || catID <= 0 {
+		if err != nil || catID < 0 {
 			continue
 		}
 		bindingID, err := strconv.ParseInt(strings.TrimSpace(bindingRaw), 10, 64)
