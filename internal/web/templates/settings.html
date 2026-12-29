@@ -128,7 +128,7 @@
         {{template "binding-rows" .}}
       </div>
       {{if not .Bindings}}
-      <div class="empty-state" style="margin:8px 0 0 0;">
+      <div id="bindings-empty" class="empty-state" style="margin:8px 0 0 0;">
         <p><b>No bindings configured.</b></p>
         <p>To start using mangarr, configure at least one binding to define your first library destination. Click <b>+ Add Binding</b> above.</p>
       </div>
@@ -199,10 +199,10 @@
           {{template "rule-rows" .}}
         </div>
         {{if not .Rules}}
-        <p class="empty-state" style="margin:8px 0 0 0;">No rules configured. Click <b>+ Add Rule</b> above to define how series get classified.</p>
+        <p id="rules-empty" class="empty-state" style="margin:8px 0 0 0;">No rules configured. Click <b>+ Add Rule</b> above to define how series get classified.</p>
         {{end}}
       {{else}}
-        <p class="empty-state" style="margin:8px 0 0 0;">Configure at least one binding above before adding classification rules — rules need a target binding to route to.</p>
+        <p class="empty-state" style="margin:8px 0 0 0;">Save at least one binding before adding classification rules — rules need a saved target.</p>
       {{end}}
     </div>
   </div>
@@ -278,7 +278,7 @@
         </div>
       </div>
       {{else}}
-      <p class="empty-state" style="margin:8px 0 0 0;">Configure at least one binding above to enable a default-binding fallback.</p>
+      <p class="empty-state" style="margin:8px 0 0 0;">Save at least one binding to choose a default destination.</p>
       {{end}}
     </div>
   </div>
@@ -287,7 +287,7 @@
   <div class="settings-card">
     <div class="settings-card-header">
       <p class="settings-card-title">Suwayomi Connection</p>
-      <p class="settings-card-desc">Optional. Used by the Library Map below to route Suwayomi-categorised series to specific Kavita libraries instead of consulting AniList.</p>
+      <p class="settings-card-desc">Optional. Lets category overrides route Suwayomi series to saved library bindings without consulting AniList.</p>
     </div>
     <div class="settings-card-body">
       <div class="settings-row">
@@ -414,7 +414,7 @@
   <div class="settings-card">
     <div class="settings-card-header">
       <p class="settings-card-title">Library Map</p>
-      <p class="settings-card-desc">When a series comes from a Suwayomi category below, route it to the chosen binding instead of falling through to the Classification Rules above.</p>
+      <p class="settings-card-desc">After manual assignments and path-only rules, Suwayomi category overrides take priority over metadata-based rules and the default binding.</p>
     </div>
     <div class="settings-card-body" style="padding-bottom:8px;">
 
@@ -430,6 +430,7 @@
                   hx-target="#suwayomi-override-body"
                   hx-swap="innerHTML">Refresh categories from Suwayomi</button>
         </div>
+        <p class="settings-subcard-desc">Save override edits before refreshing. Refresh reloads the saved overrides.</p>
         <div id="suwayomi-override-body">
           {{/* Delegated to the shared partial — byte-for-byte identical to
                what the /api/suwayomi/categories/fragment endpoint emits.
@@ -656,6 +657,7 @@ function selectBrowseFolder(button) {
       body.appendChild(wrapper.firstChild);
     }
     if (window.htmx) { htmx.process(body); }
+    document.getElementById('bindings-empty')?.remove();
   };
 
   // When the user picks a Kavita library, auto-fill the row's Library Path
@@ -700,6 +702,7 @@ function selectBrowseFolder(button) {
     while (wrapper.firstChild) {
       body.appendChild(wrapper.firstChild);
     }
+    document.getElementById('rules-empty')?.remove();
   };
 })();
 

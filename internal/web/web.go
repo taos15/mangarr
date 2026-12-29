@@ -67,17 +67,13 @@ import (
 )
 
 // overrideRowView is the view-model for one Suwayomi category override row
-// on the Settings page. It pre-resolves the display name (from a fresh
-// Suwayomi snapshot) and the AniList content-type badge (from a reverse
-// lookup against KavitaLibIDsByType — the Plan B carry-forward constraint).
+// on the Settings page. The name comes from the Suwayomi category snapshot.
 type overrideRowView struct {
-	Index       int
-	CatID       int64
-	CatName     string // resolved category name, or "Unknown (ID: N)" when stale
-	CatKnown    bool   // false → render the "Unknown" hint inline
-	LibID       int64
-	LibLabel    string
-	ContentType model.ContentType
+	Index     int
+	CatID     int64
+	CatName   string
+	CatKnown  bool
+	BindingID int64
 }
 
 //go:embed templates/*.html static/htmx.min.js static/mangarr.css

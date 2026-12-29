@@ -388,21 +388,12 @@ func TestSuwayomiOverridesDropdownIncludesAllBindings(t *testing.T) {
 		bindings: []model.Binding{
 			{ID: 1, Name: "Manga"},
 			{ID: 2, Name: "Manga 18+"},
-			// Light Novels is explicitly NON-primary — v1 dropdown would
-			// have filtered this out via overrideLibraryChoices().
 			{ID: 3, Name: "Light Novels"},
 		},
 		settings: model.Settings{
-			SuwayomiBaseURL:  srv.URL,
-			SuwayomiAuthType: model.SuwayomiAuthNone,
-			// Use v1 override map so a row renders (Task 5 migrates the
-			// read-source to SuwayomiCategoryBindings). The widening Task 4
-			// owns is the dropdown's option list, regardless of row source.
-			SuwayomiCategoryOverrides: map[int64]int64{10: 3},
-			// KavitaLibIDsByType non-empty so the override card is NOT
-			// blocked by the "configure AniList first" prompt.
-			KavitaLibIDsByType: map[model.ContentType]int64{model.TypeManga: 1},
-			LibraryRoots:       map[model.ContentType]string{},
+			SuwayomiBaseURL:          srv.URL,
+			SuwayomiAuthType:         model.SuwayomiAuthNone,
+			SuwayomiCategoryBindings: map[int64]int64{10: 3},
 		},
 	}
 	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
@@ -459,13 +450,9 @@ func TestSuwayomiOverridesFragmentUsesBindingFormFieldName(t *testing.T) {
 	st := &fakeStore{
 		bindings: []model.Binding{{ID: 2, Name: "Manhwa"}},
 		settings: model.Settings{
-			SuwayomiBaseURL:  srv.URL,
-			SuwayomiAuthType: model.SuwayomiAuthNone,
-			// v1 override map so a row renders. Task 5 migrates the read
-			// source; Task 4 only renames the right-hand form field.
-			SuwayomiCategoryOverrides: map[int64]int64{5: 2},
-			KavitaLibIDsByType:        map[model.ContentType]int64{model.TypeManga: 1},
-			LibraryRoots:              map[model.ContentType]string{},
+			SuwayomiBaseURL:          srv.URL,
+			SuwayomiAuthType:         model.SuwayomiAuthNone,
+			SuwayomiCategoryBindings: map[int64]int64{5: 2},
 		},
 	}
 	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})

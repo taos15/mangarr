@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gavinmcfall/mangarr/internal/kavita"
 	"github.com/gavinmcfall/mangarr/internal/model"
 	"github.com/gavinmcfall/mangarr/internal/suwayomi"
 )
@@ -244,18 +243,8 @@ func (h *Handler) apiSuwayomiCategories(w http.ResponseWriter, r *http.Request) 
 // label-regression that surfaced in code review).
 type libraryMapData struct {
 	SuwayomiCategories []suwayomi.Category
-	OverrideLibChoices []overrideLibraryChoice
 	OverrideRows       []overrideRowView
-	// Bindings carries every v2 Library Binding for the override row's
-	// right-hand dropdown. Plan B widens the dropdown from "3 primary
-	// content-type Kavita libraries" (the Library Map Plan C constraint
-	// dissolved by Plan A) to every persisted binding. The fragment
-	// endpoint and /settings both populate this from store.ListBindings.
-	Bindings []model.Binding
-	// OverrideUnconfigured is true when KavitaLibIDsByType is empty →
-	// override card renders the "configure AniList first" prompt and no
-	// rows.
-	OverrideUnconfigured bool
+	Bindings           []model.Binding
 	// OverrideSuwayomiUnconfigured is true when Suwayomi base URL is
 	// empty → override card renders the "configure Suwayomi" prompt
 	// AND the saved rows (so the user can see what is persisted).
@@ -267,58 +256,34 @@ type libraryMapData struct {
 
 // buildLibraryMapData assembles the override-card view-model. It is the
 // single source of truth for what /settings AND the fragment endpoint
-// render. Both call sites pass through here so the Kavita library-name
-// upgrade (and any future enrichment) cannot drift between them.
+// render. Saved routing uses local binding IDs, not reader library IDs.
 //
-// Network calls inside (Suwayomi categories + Kavita library names) are
+// The Suwayomi category fetch is
 // bounded by the supplied context. Errors are surfaced via OverrideError /
 // OverrideSuwayomiUnconfigured rather than returned, so the caller can
 // always render the card even when the upstreams are down.
 func buildLibraryMapData(ctx context.Context, settings model.Settings, bindings []model.Binding) libraryMapData {
 	out := libraryMapData{Bindings: bindings}
-	libChoices := overrideLibraryChoices(settings)
-
-	// Empty KavitaLibIDsByType = nothing to route to. Render the
-	// configure-first prompt; don't fetch anything from Suwayomi.
-	if len(libChoices) == 0 {
-		out.OverrideUnconfigured = true
-		return out
-	}
-
-	// Upgrade override-library labels with real Kavita names where
-	// possible. Best-effort: failure leaves placeholder labels in place.
-	libChoices = resolveOverrideLibraryNames(ctx, settings, libChoices)
-	out.OverrideLibChoices = libChoices
-
-	if strings.TrimSpace(settings.SuwayomiBaseURL) == "" {
-		out.OverrideSuwayomiUnconfigured = true
-		// Render saved rows even with empty SuwayomiCategories — they
-		// fall back to "Unknown (ID: N)" so the user sees what's saved.
-		out.OverrideRows = buildOverrideRows(settings.SuwayomiCategoryOverrides, nil, libChoices)
+	if len(bindings) == 0 && len(settings.SuwayomiCategoryBindings) == 0 {
 		return out
 	}
 
 	client, ok := newSuwayomiClient(settings)
 	if !ok {
 		out.OverrideSuwayomiUnconfigured = true
-		out.OverrideRows = buildOverrideRows(settings.SuwayomiCategoryOverrides, nil, libChoices)
-		return out
-	}
-	cats, err := client.ListCategories(ctx)
-	if err != nil {
+	} else if cats, err := client.ListCategories(ctx); err != nil {
 		out.OverrideError = sanitiseSuwayomiError(err, settings)
-		out.OverrideRows = buildOverrideRows(settings.SuwayomiCategoryOverrides, nil, libChoices)
-		return out
+	} else {
+		out.SuwayomiCategories = cats
 	}
-	out.SuwayomiCategories = cats
-	out.OverrideRows = buildOverrideRows(settings.SuwayomiCategoryOverrides, cats, libChoices)
+	out.OverrideRows = buildOverrideRows(settings.SuwayomiCategoryBindings, out.SuwayomiCategories)
 	return out
 }
 
 // apiSuwayomiCategoriesFragment handles GET /api/suwayomi/categories/fragment.
 //
 // Returns the override-card body: one row per entry in
-// SuwayomiCategoryOverrides plus an empty "Add" row template (rendered via
+// SuwayomiCategoryBindings plus an empty "Add" row template (rendered via
 // JS on click). Renders via the shared override-fragment template so the
 // output is byte-for-byte identical to what the Settings page renders on
 // initial GET. Always returns 200 with HTML so HTMX can swap the result
@@ -343,86 +308,17 @@ func (h *Handler) apiSuwayomiCategoriesFragment(w http.ResponseWriter, r *http.R
 	}
 }
 
-// overrideLibraryChoice is one entry in the override-row Kavita library
-// dropdown. The dropdown is filtered to libraries assigned to one of the
-// three primary content types — overrides that map to other libraries would
-// silently route to Unmatched (Plan B carry-forward constraint).
-type overrideLibraryChoice struct {
-	ID          int64
-	Label       string            // human-readable: kavita library name
-	ContentType model.ContentType // resolved content type from KavitaLibIDsByType
-}
-
-// overrideLibraryChoices returns the Kavita libraries the user has assigned
-// to one of the three primary content types. We do NOT re-fetch from Kavita
-// here — the assignment lives in Settings.KavitaLibIDsByType, and the names
-// can be fetched server-side once when rendering. For the fragment endpoint
-// we get the names lazily (id-only labels are acceptable when Kavita is
-// unreachable, since the override card depends on user configuration above).
-func overrideLibraryChoices(s model.Settings) []overrideLibraryChoice {
-	if len(s.KavitaLibIDsByType) == 0 {
-		return nil
-	}
-	order := []model.ContentType{model.TypeManga, model.TypeManhwa, model.TypeManhua}
-	var out []overrideLibraryChoice
-	seen := map[int64]bool{}
-	for _, ct := range order {
-		id := s.KavitaLibIDsByType[ct]
-		if id <= 0 || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, overrideLibraryChoice{
-			ID:          id,
-			Label:       fmt.Sprintf("Library #%d (%s)", id, ct),
-			ContentType: ct,
-		})
-	}
-	return out
-}
-
-// resolveOverrideLibraryNames upgrades the Library label from "Library #N (Manga)"
-// to "<actualName> (Manga)" when Kavita is reachable. Best-effort: failure is
-// invisible — the operator still sees a working override card with id labels.
-func resolveOverrideLibraryNames(ctx context.Context, s model.Settings, choices []overrideLibraryChoice) []overrideLibraryChoice {
-	if len(choices) == 0 || s.KavitaBaseURL == "" || s.KavitaAPIKey == "" {
-		return choices
-	}
-	client := kavita.New(s.KavitaBaseURL, s.KavitaAPIKey)
-	libs, err := client.ListLibraries(ctx)
-	if err != nil {
-		return choices
-	}
-	byID := make(map[int64]string, len(libs))
-	for _, lib := range libs {
-		byID[lib.ID] = lib.Name
-	}
-	out := make([]overrideLibraryChoice, len(choices))
-	for i, c := range choices {
-		if name, ok := byID[c.ID]; ok && name != "" {
-			out[i] = overrideLibraryChoice{
-				ID:          c.ID,
-				Label:       fmt.Sprintf("%s (%s)", name, c.ContentType),
-				ContentType: c.ContentType,
-			}
-		} else {
-			out[i] = c
-		}
-	}
-	return out
-}
-
 // buildOverrideRows assembles the view-models the Settings template renders
 // directly (initial GET /settings). cats may be nil — saved categories then
 // render as "Unknown (ID: N)".
-func buildOverrideRows(overrides map[int64]int64, cats []suwayomi.Category, libChoices []overrideLibraryChoice) []overrideRowView {
+func buildOverrideRows(overrides map[int64]int64, cats []suwayomi.Category) []overrideRowView {
 	type savedRow struct {
-		catID int64
-		libID int64
+		catID     int64
+		bindingID int64
 	}
 	var rows []savedRow
-	for catID, libID := range overrides {
-		rows = append(rows, savedRow{catID, libID})
+	for catID, bindingID := range overrides {
+		rows = append(rows, savedRow{catID, bindingID})
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].catID < rows[j].catID })
 
@@ -433,22 +329,14 @@ func buildOverrideRows(overrides map[int64]int64, cats []suwayomi.Category, libC
 
 	out := make([]overrideRowView, 0, len(rows))
 	for i, r := range rows {
-		view := overrideRowView{Index: i, CatID: r.catID, LibID: r.libID}
+		view := overrideRowView{Index: i, CatID: r.catID, BindingID: r.bindingID}
 		if c, ok := catByID[r.catID]; ok {
 			view.CatName = c.Name
 			view.CatKnown = true
 		} else {
 			view.CatName = fmt.Sprintf("Unknown (ID: %d)", r.catID)
 		}
-		for _, lc := range libChoices {
-			if lc.ID == r.libID {
-				view.LibLabel = lc.Label
-				view.ContentType = lc.ContentType
-				break
-			}
-		}
 		out = append(out, view)
 	}
 	return out
 }
-

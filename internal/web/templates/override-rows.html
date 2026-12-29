@@ -16,18 +16,18 @@
     <div class="settings-input-wrap">
       <select name="override_binding_{{.Index}}">
         <option value="0">(select binding)</option>
-        {{$savedBinding := .LibID}}
+        {{$savedBinding := .BindingID}}
         {{range $bindings}}<option value="{{.ID}}"{{if eq .ID $savedBinding}} selected{{end}}>{{.Name}}</option>{{end}}
         {{if and (gt $savedBinding 0) (not (bindingExists $bindings $savedBinding))}}
           <option value="{{$savedBinding}}" selected>Unknown binding (ID: {{$savedBinding}})</option>
         {{end}}
       </select>
     </div>
-    {{if .ContentType}}<span class="override-badge pill pill-{{.ContentType | lower}}">{{.ContentType}}</span>{{else if gt .LibID 0}}<span class="override-badge pill pill-error">unmapped</span>{{end}}
     <button type="button" class="btn-sm override-delete" onclick="this.closest('.override-row').remove()">&#x2715;</button>
   </div>
 {{end}}
 </div>
+{{if $bindings}}
 <input type="hidden" id="override-next-idx" value="{{len .OverrideRows}}">
 <div class="override-actions" style="margin-top:12px;">
   <button type="button" class="btn-sm" onclick="mangarrAddOverrideRow()">+ Add override</button>
@@ -51,7 +51,11 @@
   </div>
 </template>
 {{end}}
+{{end}}
 
 {{define "override-fragment"}}
-{{if .OverrideUnconfigured}}<div class="form-error">Configure AniList Classification above before adding Suwayomi overrides — overrides can only route to one of the three primary content-type libraries.</div>{{else if .OverrideSuwayomiUnconfigured}}<div class="form-error">Suwayomi not configured. Set the base URL in the Suwayomi Connection panel above, click Save, then Refresh.</div>{{template "override-rows" .}}{{else}}{{if .OverrideError}}<div class="form-error">Suwayomi unreachable: {{.OverrideError}}. Check Settings &#8594; Suwayomi Connection.</div>{{end}}{{template "override-rows" .}}{{end}}
+{{if not .Bindings}}<p class="empty-state">Save at least one library binding before adding Suwayomi overrides.</p>{{end}}
+{{if .OverrideSuwayomiUnconfigured}}<div class="form-error">Suwayomi not configured. Set the base URL in the Suwayomi Connection panel above, click Save, then Refresh.</div>{{end}}
+{{if .OverrideError}}<div class="form-error">Suwayomi unreachable: {{.OverrideError}}. Check Settings &#8594; Suwayomi Connection.</div>{{end}}
+{{if or .Bindings .OverrideRows}}{{template "override-rows" .}}{{end}}
 {{end}}
