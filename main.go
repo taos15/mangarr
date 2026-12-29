@@ -14,6 +14,7 @@
 // Optional env vars (download roots are now managed via the Settings UI):
 //
 //	MANGARR_DOWNLOAD_ROOTS         (seed roots on first boot if Settings.DownloadRoots is empty)
+//	MANGARR_BROWSE_ROOTS           (optional filesystem picker roots; default /media,/config)
 //	MANGARR_DB_PATH                (default /config/mangarr.db)
 //	MANGARR_HTTP_ADDR              (default :8590)
 //	MANGARR_ANILIST_ENDPOINT       (override AniList GraphQL URL; default https://graphql.anilist.co)
@@ -55,6 +56,11 @@ import (
 
 func libraryRootsHealthCheck(st *store.Store) health.Check {
 	return healthchecks.LibraryRootsCheck(st.ListBindings)
+}
+
+func newWebHandler(cfg config.Config, opts web.HandlerOpts) *web.Handler {
+	opts.BrowseRoots = cfg.BrowseRoots
+	return web.NewHandler(opts)
 }
 
 func main() {
@@ -317,7 +323,7 @@ func main() {
 	suwayomiAdapter := &suwayomiOrchAdapter{settings: st}
 
 	// ---- web handler ----
-	h := web.NewHandler(web.HandlerOpts{
+	h := newWebHandler(cfg, web.HandlerOpts{
 		Store:                   st,
 		Runner:                  p,
 		SeriesFiler:             p,
@@ -327,7 +333,6 @@ func main() {
 		Metrics:                 metricsReg,
 		Previewer:               p,
 		Suwayomi:                suwayomiAdapter,
-		BrowseRoots:             []string{"/media", "/config"},
 		RecycleBin:              bin,
 		RecycleBinPath:          cfg.RecycleBinPath,
 		RecycleBinRetentionDays: cfg.RecycleBinRetentionDays,

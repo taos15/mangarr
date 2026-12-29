@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -100,5 +101,24 @@ func TestLoadBackupEnvOverrides(t *testing.T) {
 	}
 	if c.BackupIntervalHours != 6 {
 		t.Fatalf("want BackupIntervalHours=6, got %d", c.BackupIntervalHours)
+	}
+}
+func TestLoadRejectsInvalidBrowseRoots(t *testing.T) {
+	for _, raw := range []string{"relative/path", "/absolute,relative", " , , "} {
+		t.Run(raw, func(t *testing.T) {
+			t.Setenv("MANGARR_BROWSE_ROOTS", raw)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MANGARR_BROWSE_ROOTS") {
+				t.Fatalf("expected browse configuration error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadDoesNotRequireBrowseMountsAtStartup(t *testing.T) {
+	root := t.TempDir() + "/not-mounted"
+	t.Setenv("MANGARR_BROWSE_ROOTS", root)
+	cfg, err := Load()
+	if err != nil || len(cfg.BrowseRoots) != 1 || cfg.BrowseRoots[0] != root {
+		t.Fatalf("want configured mount %q without checking existence, got %v (%v)", root, cfg.BrowseRoots, err)
 	}
 }

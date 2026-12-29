@@ -948,7 +948,7 @@ func TestSettingsPageBindingRowHasBrowseButton(t *testing.T) {
 		t.Errorf("expected id=\"binding_library_root_9\" on the path input so Browse can find it; body excerpt:\n%s",
 			excerpt(body, "binding_library_root_9", 600))
 	}
-	if !strings.Contains(body, `target: "binding_library_root_9"`) {
+	if !strings.Contains(body, `hx-vals='js:{...browsePickerValues("binding_library_root_9")}'`) {
 		t.Errorf("expected Browse hx-vals to target binding_library_root_9; body excerpt:\n%s",
 			excerpt(body, "binding_library_root_9", 800))
 	}
