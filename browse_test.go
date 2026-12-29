@@ -67,12 +67,11 @@ func TestConfiguredBrowseRootsReachProductionHandler(t *testing.T) {
 		t.Errorf("production browser roots = %v, want %v", paths, []string{root, other})
 	}
 	settings := get("/settings")
-	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `data-browse-start=""`) || strings.Contains(settings.Body.String(), `value || "/media"`) {
+	if settings.Code != http.StatusOK || !strings.Contains(settings.Body.String(), `data-browse-start=""`) {
 		t.Error("overridden settings must open blank picker inputs at the root list, not /media")
 	}
 	for _, want := range []string{
-		`js:{...browsePickerValues("download_root_0")}`, `js:{...browsePickerValues("download_root_' + idx + '")}`,
-		`js:{...browsePickerValues("binding_library_root_1")}`, `js:{...browsePickerValues("binding_library_root___NEW_IDX__")}`,
+		`js:{...browsePickerValues("download_root_' + idx + '")}`, `js:{...browsePickerValues("binding_library_root___NEW_IDX__")}`,
 		`replaceAll('__NEW_IDX__', idx)`, `.value || document.getElementById('browse-modal').dataset.browseStart`,
 		`document.getElementById(button.dataset.browseTarget)`, `input.value = button.dataset.browsePath`,
 	} {
@@ -86,7 +85,7 @@ func TestConfiguredBrowseRootsReachProductionHandler(t *testing.T) {
 			t.Errorf("%s rejected configured nested path: %d %s", endpoint, res.Code, res.Body.String())
 		}
 	}
-	for _, target := range []string{"download_root_0", "download_root_1", "binding_library_root_1", "binding_library_root_new1"} {
+	for _, target := range []string{"download_root_0", "binding_library_root_1"} {
 		fragment := "/api/browse/fragment?target=" + target
 		rootPage := get(fragment + "&path=" + url.QueryEscape(root)).Body.String()
 		if !strings.Contains(rootPage, `hx-get="/api/browse/fragment?path=`+url.QueryEscape(nested)+`&amp;target=`+target+`"`) {

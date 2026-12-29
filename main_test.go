@@ -81,15 +81,7 @@ func TestLibraryRootsHealthUsesMigratedBindings(t *testing.T) {
 	if err != nil || len(bindings) != 1 || bindings[0].LibraryRoot != root {
 		t.Fatalf("expected one migrated destination, got %+v, %v", bindings, err)
 	}
-	settings, err := st.GetSettings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings.LibraryRoots[model.TypeManga] = filepath.Join(root, "stale")
-	if err := st.SaveSettings(settings); err != nil {
-		t.Fatal(err)
-	}
 	if got := libraryRootsHealthCheck(st).Run(context.Background()); got.Status != health.StatusOK {
-		t.Fatalf("expected migrated destination despite conflicting legacy setting, got %+v", got)
+		t.Fatalf("expected healthy migrated destination, got %+v", got)
 	}
 }

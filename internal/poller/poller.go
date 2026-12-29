@@ -9,15 +9,14 @@
 //     - BindingID present but no matching row: ActionError (binding deleted
 //     between save and tick — surfaces the race to the operator).
 //     - BindingID resolved: filed into Binding.LibraryRoot via Filer.File +
-//     ActionFiled, then Kavita scan against Binding.KavitaLibID.
-//  4. After filing, triggers a Kavita library scan (once per library per
-//     RunOnce call). The dedup map is marked only on success — a transient
-//     Kavita failure does not block a retry from a later same-binding series
-//     in this tick.
-//  5. Every outcome (filed/unmatched/scan-triggered/error) is recorded via
-//     ActivityWriter with the Decision.Via tag for the UI's Activity/History
-//     view. Activity writes are best-effort: a failed AddActivity does not
-//     abort the tick.
+//     ActionFiled when files changed.
+//  4. After all filing, asks each configured reader (Kavita, Komga) to scan
+//     its changed libraries, once per library. A failed scan stays pending
+//     for the next pass and does not affect the other reader.
+//  5. Changes, unmatched series, conflicts, reader scans and errors are
+//     recorded via ActivityWriter for the UI's Activity/History view; an
+//     unchanged series adds no filed entry. Activity writes are best-effort:
+//     a failed AddActivity does not abort the tick.
 //
 // Interfaces are minimal so unit tests inject fakes without importing the
 // concrete scanner/classifier/filer/kavita packages. The concrete wiring
@@ -202,15 +201,12 @@ func (p *Poller) LockFiling() func() {
 // any meaningful work (e.g. the scanner itself fails to start, or the
 // bindings table is unreadable).
 //
-// Kavita scans are deduplicated per binding library ID: if multiple
-// series share the same Binding in a single RunOnce call, only one scan
-// is triggered for that library — BUT only on success. A failed scan
-// does not poison the dedup map, so a later same-binding series in this
-// tick will retry.
+// Reader scans run once per changed library and reader, after all filing.
+// A failed scan is not repeated in this pass; it stays pending for the next.
 //
-// Every outcome is recorded via ActivityWriter (filed / unmatched /
-// scan-triggered / error) AFTER the action completes — never before —
-// so a mid-tick crash cannot produce a phantom success entry.
+// Activity is recorded AFTER an action completes — never before — so a
+// mid-tick crash cannot produce a phantom success entry. An unchanged
+// series adds no filed entry.
 func (p *Poller) RunOnce(ctx context.Context) error {
 	p.filingMu.Lock()
 	defer p.filingMu.Unlock()
