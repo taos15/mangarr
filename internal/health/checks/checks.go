@@ -70,80 +70,85 @@ func DownloadRootsCheck(roots []string) health.Check {
 	}
 }
 
-// LibraryRootsCheck returns a Check that verifies all configured library
-// roots exist and are writable.
-func LibraryRootsCheck(settingsLoader func() (model.Settings, error)) health.Check {
+// LibraryRootsCheck verifies the destinations in the current bindings, the
+// same source of configuration used by normal filing.
+func LibraryRootsCheck(listBindings func() ([]model.Binding, error)) health.Check {
+	return libraryRootsCheck(listBindings, os.MkdirTemp)
+}
+
+func libraryRootsCheck(listBindings func() ([]model.Binding, error), makeProbe func(string, string) (string, error)) health.Check {
 	return health.Check{
 		ID:   "library-roots",
 		Name: "Library roots",
 		Run: func(ctx context.Context) health.Result {
-			settings, err := settingsLoader()
+			bindings, err := listBindings()
 			if err != nil {
 				return health.Result{
 					ID:          "library-roots",
 					Name:        "Library roots",
 					Status:      health.StatusError,
-					Message:     "Failed to load settings: " + err.Error(),
-					Remediation: "Check database connectivity.",
+					Message:     "Failed to load library bindings: " + err.Error(),
+					Remediation: "Check database connectivity and binding storage.",
 				}
 			}
-			if len(settings.LibraryRoots) == 0 {
+			if len(bindings) == 0 {
 				return health.Result{
 					ID:          "library-roots",
 					Name:        "Library roots",
 					Status:      health.StatusError,
-					Message:     "No library roots configured",
-					Remediation: "Configure at least one library root path in Settings.",
+					Message:     "No library bindings configured",
+					Remediation: "Add a library binding with a destination in Settings.",
 				}
 			}
 
-			var missing []string
-			var unwritable []string
+			var problems []string
+			status := health.StatusOK
 			ok := 0
-			for ct, path := range settings.LibraryRoots {
+			for _, binding := range bindings {
+				path := binding.LibraryRoot
+				label := fmt.Sprintf("binding %q (id=%d)", binding.Name, binding.ID)
 				if path == "" {
+					status = health.StatusError
+					problems = append(problems, label+" has no destination")
 					continue
 				}
+				label += fmt.Sprintf(" at %q", path)
 				info, err := os.Stat(path)
-				if err != nil || !info.IsDir() {
-					missing = append(missing, fmt.Sprintf("%s(%s)", path, ct))
+				if os.IsNotExist(err) || (err == nil && !info.IsDir()) {
+					if status == health.StatusOK {
+						status = health.StatusWarn
+					}
+					problems = append(problems, label+" is missing or not a directory")
 					continue
 				}
-				// Write-test: create a temp dir and remove it.
-				testDir := path + "/.mangarr-health-probe"
-				if mkErr := os.Mkdir(testDir, 0o700); mkErr != nil {
-					unwritable = append(unwritable, fmt.Sprintf("%s(%s)", path, ct))
+				if err != nil {
+					status = health.StatusError
+					problems = append(problems, label+" is inaccessible")
 					continue
 				}
-				os.Remove(testDir)
+				testDir, err := makeProbe(path, ".mangarr-health-probe-")
+				if err != nil {
+					status = health.StatusError
+					problems = append(problems, label+" is not writable")
+					continue
+				}
+				if err := os.Remove(testDir); err != nil && !os.IsNotExist(err) {
+					status = health.StatusError
+					problems = append(problems, fmt.Sprintf("%s: remove leftover probe %q", label, testDir))
+					continue
+				}
 				ok++
 			}
 
-			switch {
-			case len(missing) > 0:
-				return health.Result{
-					ID:          "library-roots",
-					Name:        "Library roots",
-					Status:      health.StatusWarn,
-					Message:     fmt.Sprintf("%d root(s) missing: %s", len(missing), strings.Join(missing, ", ")),
-					Remediation: "Ensure library root directories exist and are mounted.",
-				}
-			case len(unwritable) > 0:
-				return health.Result{
-					ID:          "library-roots",
-					Name:        "Library roots",
-					Status:      health.StatusError,
-					Message:     fmt.Sprintf("%d root(s) not writable: %s", len(unwritable), strings.Join(unwritable, ", ")),
-					Remediation: "Ensure the mangarr process has write permission on all library roots.",
-				}
-			default:
-				return health.Result{
-					ID:      "library-roots",
-					Name:    "Library roots",
-					Status:  health.StatusOK,
-					Message: fmt.Sprintf("%d root(s) accessible and writable", ok),
-				}
+			result := health.Result{
+				ID: "library-roots", Name: "Library roots", Status: status,
+				Message: fmt.Sprintf("%d/%d binding destinations accessible and writable", ok, len(bindings)),
 			}
+			if len(problems) > 0 {
+				result.Message += ": " + strings.Join(problems, "; ")
+				result.Remediation = "Check library bindings in Settings and ensure their destinations are mounted and writable by mangarr."
+			}
+			return result
 		},
 	}
 }
