@@ -279,6 +279,7 @@ type Handler struct {
 	refiler                 SeriesRefiler   // optional; /api/series/{id}/refile returns 503 when nil
 	recycleBin              *recyclebin.Bin // optional; per-chapter remove returns 503 when nil
 	browseRoots             []string        // allowlist for /api/browse (injected; tests can override)
+	browseStart             string          // start for blank picker inputs; empty opens the root list
 	recycleBinPath          string
 	recycleBinRetentionDays int
 	backupDir               string
@@ -298,8 +299,10 @@ func NewHandler(opts HandlerOpts) *Handler {
 		mh = opts.Metrics.Handler()
 	}
 	browseRoots := opts.BrowseRoots
+	browseStart := ""
 	if browseRoots == nil {
 		browseRoots = []string{"/media", "/config"}
+		browseStart = browseRoots[0]
 	}
 	h := &Handler{
 		mux:                     http.NewServeMux(),
@@ -311,6 +314,7 @@ func NewHandler(opts HandlerOpts) *Handler {
 		refiler:                 opts.Refiler,
 		recycleBin:              opts.RecycleBin,
 		browseRoots:             browseRoots,
+		browseStart:             browseStart,
 		recycleBinPath:          opts.RecycleBinPath,
 		recycleBinRetentionDays: opts.RecycleBinRetentionDays,
 		backupDir:               opts.Backup.Config.Dir,
@@ -752,6 +756,7 @@ type settingsPageData struct {
 	Flash         string
 	Error         string
 	DownloadRoots []string // pre-extracted from Settings for template convenience
+	BrowseStart   string
 	// KavitaLibraries holds the fetched Kavita library list for the select dropdowns.
 	// Nil/empty means Kavita is not configured or unreachable → render placeholders.
 	KavitaLibraries []kavita.Library
@@ -1606,6 +1611,7 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 		KavitaAPIKey:            settings.KavitaAPIKey,
 		Flash:                   flashMsg,
 		DownloadRoots:           settings.DownloadRoots,
+		BrowseStart:             h.browseStart,
 		KavitaLibraries:         kavitaLibs,
 		KavitaLibError:          kavitaLibErr,
 		Bindings:                bindings,
@@ -1679,6 +1685,7 @@ func (h *Handler) renderSettingsWithError(
 		KavitaAPIKey:            settings.KavitaAPIKey,
 		Error:                   msg,
 		DownloadRoots:           settings.DownloadRoots,
+		BrowseStart:             h.browseStart,
 		Bindings:                bindings,
 		Rules:                   rules,
 		SuwayomiBaseURL:         settings.SuwayomiBaseURL,
@@ -2598,12 +2605,26 @@ func (h *Handler) resolveBrowsePath(rawPath string) (resolved string, errMsg str
 		if err != nil {
 			continue
 		}
-		// Accept the root itself or anything strictly inside it.
-		if abs == rootAbs || strings.HasPrefix(abs, rootAbs+string(filepath.Separator)) {
+		if !browseWithin(rootAbs, abs) {
+			continue
+		}
+		// Keep the configured path for display, but don't allow symlinks
+		// beneath the root to redirect a browse outside its resolved tree.
+		resolved, pathErr := filepath.EvalSymlinks(abs)
+		if pathErr != nil {
+			return "", "Cannot read directory.", false
+		}
+		resolvedRoot, rootErr := filepath.EvalSymlinks(rootAbs)
+		if rootErr == nil && browseWithin(resolvedRoot, resolved) {
 			return abs, "", false
 		}
 	}
 	return "", "forbidden", false
+}
+
+func browseWithin(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // listDirs returns sorted directory entries under dir.
@@ -2674,7 +2695,11 @@ func (h *Handler) apiBrowse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errMsg != "" {
-		http.Error(w, errMsg, http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if errMsg == "Cannot read directory." {
+			status = http.StatusInternalServerError
+		}
+		http.Error(w, errMsg, status)
 		return
 	}
 	if synthetic {
@@ -2698,26 +2723,16 @@ func (h *Handler) apiBrowse(w http.ResponseWriter, r *http.Request) {
 // HTMX always swaps the fragment and the user sees a readable error in the modal.
 func (h *Handler) apiBrowseFragment(w http.ResponseWriter, r *http.Request) {
 	rawPath := r.URL.Query().Get("path")
-	target := r.URL.Query().Get("target") // e.g. "root_manga"
+	target := r.URL.Query().Get("target")
 	abs, errMsg, synthetic := h.resolveBrowsePath(rawPath)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if errMsg == "forbidden" {
-		fmt.Fprintf(w,
-			`<div class="browse-fragment"><div class="browse-error">This path is outside the allowed filesystem roots.</div>`+
-				`<div class="browse-actions"><button type="button" class="btn" `+
-				`hx-get="/api/browse/fragment?target=%s" hx-target="#browse-modal-body" hx-swap="innerHTML">Back to root</button>`+
-				`<button type="button" class="btn browse-cancel-btn" `+
-				`onclick="var w=document.getElementById('browse-modal');w.classList.remove('browse-modal-open');document.getElementById('browse-modal-body').innerHTML=''">Cancel</button>`+
-				`</div></div>`,
-			html(target),
-		)
-		return
+		errMsg = "This path is outside the allowed filesystem roots."
 	}
 	if errMsg != "" {
-		fmt.Fprintf(w, `<div class="browse-fragment"><div class="browse-error">%s</div></div>`, html(errMsg))
+		writeBrowseError(w, target, errMsg)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if synthetic {
 		// Render the allowlist roots as the top-level listing.
 		fmt.Fprint(w, `<div class="browse-fragment">`)
@@ -2732,7 +2747,7 @@ func (h *Handler) apiBrowseFragment(w http.ResponseWriter, r *http.Request) {
 				`<li class="browse-dir-item"><button type="button" class="browse-dir-btn" `+
 					`hx-get="/api/browse/fragment?path=%s&amp;target=%s" `+
 					`hx-target="#browse-modal-body" hx-swap="innerHTML">%s</button></li>`,
-				html(rootAbs), html(target), html(rootAbs),
+				url.QueryEscape(rootAbs), url.QueryEscape(target), html(rootAbs),
 			)
 		}
 		fmt.Fprint(w, `</ul>`)
@@ -2748,7 +2763,7 @@ func (h *Handler) apiBrowseFragment(w http.ResponseWriter, r *http.Request) {
 	crumbs := buildBreadcrumbs(abs, h.browseRoots)
 	entries, err := listDirs(abs)
 	if err != nil {
-		fmt.Fprint(w, `<div class="browse-error">Cannot read directory.</div>`)
+		writeBrowseError(w, target, "Cannot read directory.")
 		return
 	}
 	parent := h.browseParent(abs)
@@ -2763,7 +2778,7 @@ func (h *Handler) apiBrowseFragment(w http.ResponseWriter, r *http.Request) {
 					`hx-get="/api/browse/fragment?path=%s&amp;target=%s" `+
 					`hx-target="#browse-modal-body" hx-swap="innerHTML">%s</button>`+
 					`<span class="browse-crumb-sep">/</span>`,
-				html(crumb.Path), html(target), html(crumb.Label),
+				url.QueryEscape(crumb.Path), url.QueryEscape(target), html(crumb.Label),
 			)
 		} else {
 			fmt.Fprintf(w, `<span class="browse-crumb-current">%s</span>`, html(crumb.Label))
@@ -2777,7 +2792,7 @@ func (h *Handler) apiBrowseFragment(w http.ResponseWriter, r *http.Request) {
 			`<li class="browse-dir-item browse-dir-up"><button type="button" class="browse-dir-btn" `+
 				`hx-get="/api/browse/fragment?path=%s&amp;target=%s" `+
 				`hx-target="#browse-modal-body" hx-swap="innerHTML">..</button></li>`,
-			html(parent), html(target),
+			url.QueryEscape(parent), url.QueryEscape(target),
 		)
 	}
 	for _, e := range entries {
@@ -2785,15 +2800,16 @@ func (h *Handler) apiBrowseFragment(w http.ResponseWriter, r *http.Request) {
 			`<li class="browse-dir-item"><button type="button" class="browse-dir-btn" `+
 				`hx-get="/api/browse/fragment?path=%s&amp;target=%s" `+
 				`hx-target="#browse-modal-body" hx-swap="innerHTML">%s</button></li>`,
-			html(e.Path), html(target), html(e.Name),
+			url.QueryEscape(e.Path), url.QueryEscape(target), html(e.Name),
 		)
 	}
 	fmt.Fprint(w, `</ul>`)
 	// Footer actions
 	fmt.Fprint(w, `<div class="browse-actions">`)
+	writeBrowseRootButton(w, target)
 	fmt.Fprintf(w,
 		`<button type="button" class="btn btn-primary browse-select-btn" `+
-			`onclick="document.getElementById('%s').value='%s';var w=document.getElementById('browse-modal');w.classList.remove('browse-modal-open');document.getElementById('browse-modal-body').innerHTML=''">Select this folder</button>`,
+			`data-browse-target="%s" data-browse-path="%s" onclick="selectBrowseFolder(this)">Select this folder</button>`,
 		html(target), html(abs),
 	)
 	fmt.Fprint(w,
@@ -2801,6 +2817,16 @@ func (h *Handler) apiBrowseFragment(w http.ResponseWriter, r *http.Request) {
 			`onclick="var w=document.getElementById('browse-modal');w.classList.remove('browse-modal-open');document.getElementById('browse-modal-body').innerHTML=''">Cancel</button>`,
 	)
 	fmt.Fprint(w, `</div></div>`)
+}
+
+func writeBrowseRootButton(w http.ResponseWriter, target string) {
+	fmt.Fprintf(w, `<button type="button" class="btn" hx-get="/api/browse/fragment?target=%s" hx-target="#browse-modal-body" hx-swap="innerHTML">Back to root</button>`, url.QueryEscape(target))
+}
+
+func writeBrowseError(w http.ResponseWriter, target, message string) {
+	fmt.Fprintf(w, `<div class="browse-fragment"><div class="browse-error">%s</div><div class="browse-actions">`, html(message))
+	writeBrowseRootButton(w, target)
+	fmt.Fprint(w, `<button type="button" class="btn browse-cancel-btn" onclick="var w=document.getElementById('browse-modal');w.classList.remove('browse-modal-open');document.getElementById('browse-modal-body').innerHTML=''">Cancel</button></div></div>`)
 }
 
 // ---- Kavita library picker API ----
@@ -2853,7 +2879,7 @@ func buildBreadcrumbs(abs string, roots []string) []breadcrumb {
 		if err != nil {
 			continue
 		}
-		if abs == rootAbs || strings.HasPrefix(abs, rootAbs+string(filepath.Separator)) {
+		if browseWithin(rootAbs, abs) {
 			if len(rootAbs) > len(bestRoot) {
 				bestRoot = rootAbs
 			}

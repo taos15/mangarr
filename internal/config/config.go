@@ -1,13 +1,16 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 type Config struct {
 	DownloadRoots           []string
+	BrowseRoots             []string // nil keeps the web handler's defaults
 	DBPath                  string
 	HTTPAddr                string
 	RecycleBinPath          string
@@ -23,6 +26,22 @@ func Load() (Config, error) {
 	for _, r := range strings.Split(rootsRaw, ",") {
 		if r = strings.TrimSpace(r); r != "" {
 			roots = append(roots, r)
+		}
+	}
+	var browseRoots []string
+	if raw := strings.TrimSpace(os.Getenv("MANGARR_BROWSE_ROOTS")); raw != "" {
+		for _, root := range strings.Split(raw, ",") {
+			root = strings.TrimSpace(root)
+			if root == "" {
+				continue
+			}
+			if !filepath.IsAbs(root) {
+				return Config{}, fmt.Errorf("MANGARR_BROWSE_ROOTS: %q must be an absolute container path", root)
+			}
+			browseRoots = append(browseRoots, filepath.Clean(root))
+		}
+		if len(browseRoots) == 0 {
+			return Config{}, fmt.Errorf("MANGARR_BROWSE_ROOTS: specify at least one absolute container path")
 		}
 	}
 	db := os.Getenv("MANGARR_DB_PATH")
@@ -61,6 +80,7 @@ func Load() (Config, error) {
 	}
 	return Config{
 		DownloadRoots:           roots,
+		BrowseRoots:             browseRoots,
 		DBPath:                  db,
 		HTTPAddr:                addr,
 		RecycleBinPath:          binPath,

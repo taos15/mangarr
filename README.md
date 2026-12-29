@@ -19,6 +19,7 @@ Required env var: `MANGARR_DOWNLOAD_ROOTS` (comma-separated paths to watch).
 
 Optional:
 - `MANGARR_DB_PATH` — SQLite path (default `/config/mangarr.db`)
+- `MANGARR_BROWSE_ROOTS` — comma-separated absolute directories inside the container for the Settings filesystem pickers (for example, `MANGARR_BROWSE_ROOTS=/mnt/comics,/mnt/incoming`). Unset or blank keeps `/media,/config`; an explicit list replaces both. Mount the desired directories in the container. This does not change scanner inputs (`MANGARR_DOWNLOAD_ROOTS`).
 - `MANGARR_HTTP_ADDR` — listen address (default `:8590`)
 - `MANGARR_ANILIST_ENDPOINT` — override AniList GraphQL URL
 

@@ -50,7 +50,7 @@
 {{end}}
 
 <!-- Browse modal overlay — populated by HTMX; hidden via :empty -->
-<div id="browse-modal">
+<div id="browse-modal" data-browse-start="{{.BrowseStart}}">
   <div id="browse-modal-body"></div>
 </div>
 
@@ -72,7 +72,7 @@
             placeholder="/media/Downloads/suwayomi">
           <button type="button" class="btn-browse" title="Browse filesystem"
             hx-get="/api/browse/fragment"
-            hx-vals='js:{path: document.getElementById("download_root_{{$i}}").value || "/media", target: "download_root_{{$i}}"}'
+            hx-vals='js:{...browsePickerValues("download_root_{{$i}}")}'
             hx-target="#browse-modal-body"
             hx-swap="innerHTML"
             onclick="document.getElementById('browse-modal').classList.add('browse-modal-open')">
@@ -159,7 +159,7 @@
               placeholder="/media/Library/…" class="binding-root">
             <button type="button" class="btn-browse" title="Browse filesystem"
               hx-get="/api/browse/fragment"
-              hx-vals='js:{path: document.getElementById("binding_library_root___NEW_IDX__").value || "/media", target: "binding_library_root___NEW_IDX__"}'
+              hx-vals='js:{...browsePickerValues("binding_library_root___NEW_IDX__")}'
               hx-target="#browse-modal-body"
               hx-swap="innerHTML"
               onclick="document.getElementById('browse-modal').classList.add('browse-modal-open')">
@@ -591,6 +591,18 @@
 </div>
 
 <script>
+function browsePickerValues(target) {
+  return {path: document.getElementById(target).value || document.getElementById('browse-modal').dataset.browseStart, target: target};
+}
+
+function selectBrowseFolder(button) {
+  var input = document.getElementById(button.dataset.browseTarget);
+  if (!input || (input.name !== 'download_root' && !input.classList.contains('binding-root'))) return;
+  input.value = button.dataset.browsePath;
+  document.getElementById('browse-modal').classList.remove('browse-modal-open');
+  document.getElementById('browse-modal-body').innerHTML = '';
+}
+
 // Add a new empty download root row.
 (function() {
   var counter = {{len .DownloadRoots}};
@@ -606,7 +618,7 @@
         '<input type="text" name="download_root" id="download_root_' + idx + '" value="" placeholder="/media/Downloads/suwayomi">' +
         '<button type="button" class="btn-browse" title="Browse filesystem"' +
           ' hx-get="/api/browse/fragment"' +
-          ' hx-vals=\'js:{path: document.getElementById("download_root_' + idx + '").value || "/media", target: "download_root_' + idx + '"}\'' +
+          ' hx-vals=\'js:{...browsePickerValues("download_root_' + idx + '")}\'' +
           ' hx-target="#browse-modal-body" hx-swap="innerHTML"' +
           ' onclick="document.getElementById(\'browse-modal\').classList.add(\'browse-modal-open\')">' +
           '<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" width="16" height="16"><path stroke-linecap="round" stroke-linejoin="round" d="M2.25 12.75V12A2.25 2.25 0 0 1 4.5 9.75h15A2.25 2.25 0 0 1 21.75 12v.75m-8.69-6.44-2.12-2.12a1.5 1.5 0 0 0-1.061-.44H4.5A2.25 2.25 0 0 0 2.25 6v8.25m19.5 0A2.25 2.25 0 0 1 19.5 16.5h-15a2.25 2.25 0 0 1-2.25-2.25m19.5 0v-7.5A2.25 2.25 0 0 0 19.5 4.5h-15a2.25 2.25 0 0 0-2.25 2.25v7.5" /></svg>' +

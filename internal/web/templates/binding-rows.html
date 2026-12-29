@@ -22,7 +22,7 @@
           value="{{.LibraryRoot}}" placeholder="/media/Library/…" class="binding-root">
         <button type="button" class="btn-browse" title="Browse filesystem"
           hx-get="/api/browse/fragment"
-          hx-vals='js:{path: document.getElementById("binding_library_root_{{.ID}}").value || "/media", target: "binding_library_root_{{.ID}}"}'
+          hx-vals='js:{...browsePickerValues("binding_library_root_{{.ID}}")}'
           hx-target="#browse-modal-body"
           hx-swap="innerHTML"
           onclick="document.getElementById('browse-modal').classList.add('browse-modal-open')">

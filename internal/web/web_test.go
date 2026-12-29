@@ -2702,7 +2702,8 @@ func TestSettingsPageRendersDownloadRootRows(t *testing.T) {
 		t.Errorf("second download root not rendered")
 	}
 	// Each row has a Browse button — check hx-vals pattern.
-	if !strings.Contains(body, `hx-vals='js:{path:`) {
+	if !strings.Contains(body, `hx-vals='js:{...browsePickerValues("download_root_0")}'`) ||
+		!strings.Contains(body, `hx-vals='js:{...browsePickerValues("download_root_1")}'`) {
 		t.Errorf("browse-from-current hx-vals not rendered on download root rows")
 	}
 	// Each row has a remove button (✕ character or its HTML entity).
@@ -2764,9 +2765,9 @@ func TestBrowseFromCurrentPathRendersHxVals(t *testing.T) {
 		t.Fatalf("want 200, got %d", rr.Code)
 	}
 	body := rr.Body.String()
-	// All Browse buttons must use hx-vals js: pattern, not static hx-get with hardcoded path.
-	if !strings.Contains(body, `hx-vals='js:{path:`) {
-		t.Errorf("expected hx-vals='js:{path:...' pattern on Browse buttons; body excerpt:\n%s",
+	// All Browse buttons must use the current input rather than a static URL.
+	if !strings.Contains(body, `hx-vals='js:{...browsePickerValues("download_root_0")}'`) {
+		t.Errorf("expected current-path picker on the download root; body excerpt:\n%s",
 			snippet(body, "btn-browse", 400))
 	}
 	// Must NOT have the old static path pattern.
