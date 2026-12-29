@@ -3,9 +3,23 @@
 package filer
 
 import (
+	"fmt"
 	"os"
 	"syscall"
 )
+
+func fileID(info os.FileInfo) string {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	}
+	return ""
+}
+
+func sameAccess(a, b os.FileInfo) bool {
+	sa, okA := a.Sys().(*syscall.Stat_t)
+	sb, okB := b.Sys().(*syscall.Stat_t)
+	return okA && okB && sa.Uid == sb.Uid && sa.Gid == sb.Gid && a.Mode() == b.Mode()
+}
 
 // sameDevice reports whether two files live on the same filesystem device.
 // Used to tell "an existing destination that is a different file" (a real

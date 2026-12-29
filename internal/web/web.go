@@ -59,6 +59,7 @@ import (
 	"github.com/gavinmcfall/mangarr/internal/filer"
 	"github.com/gavinmcfall/mangarr/internal/health"
 	"github.com/gavinmcfall/mangarr/internal/kavita"
+	"github.com/gavinmcfall/mangarr/internal/komga"
 	"github.com/gavinmcfall/mangarr/internal/model"
 	"github.com/gavinmcfall/mangarr/internal/poller"
 	"github.com/gavinmcfall/mangarr/internal/recyclebin"
@@ -95,6 +96,7 @@ type Store interface {
 	ListBindings() ([]model.Binding, error)
 	ListRules() ([]model.ClassificationRule, error)
 	SaveBindings([]model.Binding) error
+	MarkLibraryChanged(path string) error
 	SaveRules([]model.ClassificationRule) error
 
 	// --- Bulk-download surfaces (Plan A T13) ---
@@ -149,6 +151,9 @@ type Store interface {
 	// Returns sql.ErrNoRows (wrapped) when no series matches — used by
 	// apiLibrarySync to resolve the Kavita destination dir for FiledCount.
 	GetSeriesByMangaID(mangaID int64) (model.Series, error)
+	// UnownedChapter returns a library chapter at or below path that the
+	// source does not verifiably own, or a pending recovery path, else "".
+	UnownedChapter(sourcePath, path string) (string, error)
 	// DeleteSeries removes the series row and its tags. Idempotent.
 	DeleteSeries(id int64) error
 	// SetSeriesMissingSince sets (or clears, when t is nil) series.missing_since.
@@ -415,6 +420,8 @@ func NewHandler(opts HandlerOpts) *Handler {
 	// series, and move a single filed chapter into the recycle bin.
 	h.mux.HandleFunc("POST /api/series/{id}/refile", h.apiSeriesRefile)
 	h.mux.HandleFunc("POST /api/series/{id}/chapter/remove", h.apiSeriesChapterRemove)
+	h.mux.HandleFunc("POST /api/series/{id}/identity", h.apiSeriesIdentity)
+	h.mux.HandleFunc("POST /api/series/{id}/file-choice", h.apiSeriesFileChoice)
 
 	// Series lifecycle: durable delete (with optional recycle-bin file removal)
 	// and restore (clear orphaned flag, reset to pending).
@@ -706,6 +713,7 @@ type previewRow struct {
 	Note         string
 	ChapterCount int
 	FileSummary  string // e.g. "3 file, 5 skip"
+	FileNotes    []string
 }
 
 // diskPathEntry is a labelled path within a filesystem group.
@@ -754,6 +762,9 @@ type settingsPageData struct {
 	KavitaLibraries []kavita.Library
 	// KavitaLibError is set when a library fetch attempt failed; displayed inline.
 	KavitaLibError string
+	// Same as above for Komga.
+	KomgaLibraries []komga.Library
+	KomgaLibError  string
 
 	// --- Library Bindings v2 (Plan B) ---
 	// Bindings carries every persisted Library Binding from the v2 store.
@@ -881,6 +892,14 @@ func (h *Handler) pagePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := buildPreviewPageData(entries)
+	if ids, ok := h.store.(identityStore); ok {
+		all, err := ids.SeriesIdentities()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		noteCandidates(data.Matched, all)
+	}
 	data.Page = "preview"
 	h.render(w, "preview.html", data)
 }
@@ -915,13 +934,22 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 			Note:       e.Note,
 		}
 		// Count chapters from chapter plans.
-		var nFile, nSkip int
+		var nFile, nSkip, nRepair, nUpgrade int
 		for _, p := range e.ChapterPlans {
+			if p.Error != "" {
+				row.FileNotes = append(row.FileNotes, filepath.Base(p.SrcPath)+": "+p.Error)
+			} else if p.Note != "" {
+				row.FileNotes = append(row.FileNotes, filepath.Base(p.SrcPath)+": "+p.Note)
+			}
 			switch p.Action {
-			case "file":
+			case filer.PlanFile:
 				nFile++
-			case "skip":
+			case filer.PlanSkip:
 				nSkip++
+			case filer.PlanRepair:
+				nRepair++
+			case filer.PlanUpgrade:
+				nUpgrade++
 			}
 		}
 		// ChapterCount: prefer the scanner's on-disk count so unmatched
@@ -933,7 +961,7 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 			row.ChapterCount = len(e.ChapterPlans)
 		}
 		if len(e.ChapterPlans) > 0 {
-			row.FileSummary = buildFileSummary(nFile, nSkip, len(e.ChapterPlans)-nFile-nSkip)
+			row.FileSummary = buildFileSummary(nFile, nSkip, nRepair, nUpgrade, len(e.ChapterPlans)-nFile-nSkip-nRepair-nUpgrade)
 		}
 		switch e.Status {
 		case "matched":
@@ -947,14 +975,20 @@ func buildPreviewPageData(entries []poller.PreviewEntry) previewPageData {
 	return data
 }
 
-// buildFileSummary produces a compact summary like "3 file, 5 skip" or "all skip".
-func buildFileSummary(nFile, nSkip, nErr int) string {
+// buildFileSummary produces a compact summary like "3 file, 5 skip, 1 repair".
+func buildFileSummary(nFile, nSkip, nRepair, nUpgrade, nErr int) string {
 	var parts []string
 	if nFile > 0 {
 		parts = append(parts, fmt.Sprintf("%d file", nFile))
 	}
 	if nSkip > 0 {
 		parts = append(parts, fmt.Sprintf("%d skip", nSkip))
+	}
+	if nRepair > 0 {
+		parts = append(parts, fmt.Sprintf("%d repair", nRepair))
+	}
+	if nUpgrade > 0 {
+		parts = append(parts, fmt.Sprintf("%d upgrade", nUpgrade))
 	}
 	if nErr > 0 {
 		parts = append(parts, fmt.Sprintf("%d error", nErr))
@@ -1586,6 +1620,17 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 			kavitaLibs = libs
 		}
 	}
+	var komgaLibs []komga.Library
+	var komgaLibErr string
+	if settings.KomgaBaseURL != "" && settings.KomgaAPIKey != "" {
+		fetchCtx, fetchCancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer fetchCancel()
+		if libs, err := komga.New(settings.KomgaBaseURL, settings.KomgaAPIKey).ListLibraries(fetchCtx); err != nil {
+			komgaLibErr = err.Error()
+		} else {
+			komgaLibs = libs
+		}
+	}
 
 	// --- Library Bindings v2 (Plan B) ---
 	// Best-effort: a store error renders the card with an empty list and
@@ -1623,6 +1668,8 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 		BrowseStart:             h.browseStart,
 		KavitaLibraries:         kavitaLibs,
 		KavitaLibError:          kavitaLibErr,
+		KomgaLibraries:          komgaLibs,
+		KomgaLibError:           komgaLibErr,
 		Bindings:                bindings,
 		Rules:                   rules,
 		SuwayomiBaseURL:         settings.SuwayomiBaseURL,
@@ -1883,10 +1930,35 @@ func (h *Handler) saveSettings(w http.ResponseWriter, r *http.Request) {
 
 	// Read download_root[] — repeated field name; empty values dropped.
 	var downloadRoots []string
-	for _, v := range r.Form["download_root"] {
+	rootModes, modesSubmitted := r.Form["download_root_mode"]
+	if modesSubmitted {
+		if len(rootModes) != len(r.Form["download_root"]) {
+			http.Error(w, "download root mode count does not match roots", http.StatusBadRequest)
+			return
+		}
+		settings.RootFileModes = nil
+	}
+	for i, v := range r.Form["download_root"] {
 		if v = strings.TrimSpace(v); v != "" {
 			downloadRoots = append(downloadRoots, v)
+			if i < len(rootModes) {
+				mode := model.FileMode(rootModes[i])
+				switch mode {
+				case "":
+				case model.ModeHardlink, model.ModeCopy, model.ModeMove:
+					if settings.RootFileModes == nil {
+						settings.RootFileModes = make(map[string]model.FileMode)
+					}
+					settings.RootFileModes[v] = mode
+				default:
+					http.Error(w, "invalid download root file mode", http.StatusBadRequest)
+					return
+				}
+			}
 		}
+	}
+	if len(downloadRoots) == 0 {
+		settings.RootFileModes = nil
 	}
 	settings.DownloadRoots = downloadRoots
 
@@ -1901,6 +1973,8 @@ func (h *Handler) saveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	settings.KavitaBaseURL = strings.TrimRight(r.FormValue("kavita_base_url"), "/")
 	settings.KavitaAPIKey = r.FormValue("kavita_api_key")
+	settings.KomgaBaseURL = strings.TrimRight(strings.TrimSpace(r.FormValue("komga_base_url")), "/")
+	settings.KomgaAPIKey = strings.TrimSpace(r.FormValue("komga_api_key"))
 
 	// Plan B Task 8: the v1 root_<type> + kavita_lib_<type> form fields no
 	// longer arrive on the POST — Library Bindings (binding_*) supersede them.

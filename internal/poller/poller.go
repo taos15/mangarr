@@ -61,8 +61,9 @@ type BindingLister interface {
 }
 
 // Filer moves/copies/hardlinks the series files into the destination root.
+// File returns the files it changed, also when it fails part-way.
 type Filer interface {
-	File(s model.Series, dstRoot string) error
+	File(s model.Series, dstRoot string) ([]filer.PlanEntry, error)
 }
 
 // Kavita triggers a library scan by library ID.
@@ -161,6 +162,8 @@ type Poller struct {
 	Filer      Filer
 	Planner    Planner // optional; used by Preview only
 	Kavita     Kavita
+	Komga      Komga        // optional
+	Refreshes  RefreshStore // optional; see refreshReaders
 	Unmatched  UnmatchedSink
 	Activity   ActivityWriter
 	Metrics    MetricsSink // optional; nil disables all metric calls
@@ -255,8 +258,7 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 		return fmt.Errorf("load bindings: %w", err)
 	}
 
-	// Track which Kavita library IDs have been scanned SUCCESSFULLY this tick.
-	scanned := map[int64]bool{}
+	var filed []string // destination roots filed into during this pass
 
 	for _, s := range series {
 		// Persist the discovered series first so the Series page reflects
@@ -351,11 +353,20 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 			continue
 		}
 
-		if err := p.Filer.File(s, binding.LibraryRoot); err != nil {
+		placed, err := p.Filer.File(s, binding.LibraryRoot)
+		if len(placed) > 0 { // an unchanged series is not news
+			p.recordFiled(s.Title, d.Via, "filed", binding.LibraryRoot, placed)
+		}
+		if p.Metrics != nil {
+			for range placed {
+				p.Metrics.IncFilesFiled(binding.Name)
+			}
+		}
+		if err != nil {
 			var ce *filer.ConflictError
 			if !errors.As(err, &ce) {
 				p.recordActivityVia(s.Title, model.ActionError, d.Via,
-					fmt.Sprintf("file: %v", err))
+					fmt.Sprintf("file %s into %s: %v; retried on the next scan", s.SourcePath, binding.LibraryRoot, err))
 				if p.Metrics != nil {
 					p.Metrics.IncFileError()
 				}
@@ -374,34 +385,9 @@ func (p *Poller) RunOnce(ctx context.Context) error {
 			bid := binding.ID
 			_ = p.Store.SetSeriesCurrentBinding(s.ID, &bid)
 		}
-		p.recordActivityVia(s.Title, model.ActionFiled, d.Via,
-			fmt.Sprintf("filed into %s", binding.LibraryRoot))
-		if p.Metrics != nil {
-			p.Metrics.IncFilesFiled(binding.Name)
-		}
-
-		// Trigger a Kavita scan against the binding's library (once per
-		// library per tick, gated on SUCCESS so a transient failure can
-		// be retried by the next same-binding series in this tick).
-		// KavitaLibID == 0 means "no Kavita scan needed" — skip silently.
-		if p.Kavita != nil && binding.KavitaLibID != 0 && !scanned[binding.KavitaLibID] {
-			if err := p.Kavita.ScanLibrary(binding.KavitaLibID); err != nil {
-				p.recordActivityVia(s.Title, model.ActionError, d.Via,
-					fmt.Sprintf("kavita scan library %d: %v", binding.KavitaLibID, err))
-				if p.Metrics != nil {
-					p.Metrics.IncKavitaScan("error")
-				}
-				// Do NOT mark scanned[id] — let next same-binding series retry.
-				continue
-			}
-			p.recordActivityVia(s.Title, model.ActionScanTriggered, d.Via,
-				fmt.Sprintf("library %d", binding.KavitaLibID))
-			if p.Metrics != nil {
-				p.Metrics.IncKavitaScan("success")
-			}
-			scanned[binding.KavitaLibID] = true
-		}
+		filed = append(filed, binding.LibraryRoot)
 	}
+	p.refreshReaders("", "", bindingByID, "", filed)
 
 	// GC the recycle bin at the end of each tick (best-effort).
 	if p.RecycleBin != nil {
@@ -518,18 +504,46 @@ func (p *Poller) recordConflicts(s model.Series, via string, ce *filer.ConflictE
 	}
 }
 
+const maxNamed = 5 // files named in one activity row
+
+// recordFiled lists what changed, using the placement mode actually achieved.
+func (p *Poller) recordFiled(title, via, verb, root string, files []filer.PlanEntry) {
+	names := make([]string, 0, maxNamed)
+	for _, f := range files[:min(len(files), maxNamed)] {
+		action := string(f.Action)
+		if f.Action == filer.PlanFile {
+			action = string(f.Mode)
+		}
+		names = append(names, action+" "+f.SrcPath+" → "+f.DstPath)
+	}
+	detail := fmt.Sprintf("%s %d file(s) into %s", verb, len(files), root)
+	if len(names) > 0 {
+		detail += ": " + strings.Join(names, "; ")
+	}
+	if extra := len(files) - maxNamed; extra > 0 {
+		detail += fmt.Sprintf(" (+%d more)", extra)
+	}
+	p.recordActivityVia(title, model.ActionFiled, via, detail)
+}
+
 // logConflicts records the outcome without touching the series row, so an
 // immediate assignment can save its status and binding IDs atomically.
 func (p *Poller) logConflicts(title, via string, ce *filer.ConflictError) {
-	const maxNamed = 5
 	names := make([]string, 0, maxNamed)
 	for i, c := range ce.Conflicts {
 		if i == maxNamed {
 			break
 		}
-		names = append(names, filepath.Base(c.Src)+" vs "+filepath.Base(c.ClaimedBy))
+		name := c.Src + " → " + c.Dst
+		if c.ClaimedBy != c.Dst {
+			name += " (held by " + c.ClaimedBy + ")"
+		}
+		if c.Reason != "" {
+			name += ": " + c.Reason
+		}
+		names = append(names, name)
 	}
-	detail := fmt.Sprintf("%d file(s) not filed: destination owned by another file: %s",
+	detail := fmt.Sprintf("%d file conflict(s): %s",
 		len(ce.Conflicts), strings.Join(names, "; "))
 	if extra := len(ce.Conflicts) - maxNamed; extra > 0 {
 		detail += fmt.Sprintf(" (+%d more)", extra)
@@ -705,7 +719,11 @@ func (p *Poller) RefileOne(ctx context.Context, seriesID int64) error {
 	if !ok || binding.LibraryRoot == "" {
 		return fmt.Errorf("RefileOne: binding %d missing or has no library_root", d.BindingID)
 	}
-	if err := p.Filer.File(s, binding.LibraryRoot); err != nil {
+	placed, err := p.Filer.File(s, binding.LibraryRoot)
+	if err == nil || len(placed) > 0 {
+		p.recordFiled(s.Title, d.Via, "refiled", binding.LibraryRoot, placed)
+	}
+	if err != nil {
 		var ce *filer.ConflictError
 		if !errors.As(err, &ce) {
 			return fmt.Errorf("RefileOne: file: %w", err)
@@ -714,7 +732,6 @@ func (p *Poller) RefileOne(ctx context.Context, seriesID int64) error {
 	}
 	bid := binding.ID
 	_ = p.Store.SetSeriesCurrentBinding(s.ID, &bid)
-	p.recordActivityVia(s.Title, model.ActionFiled, d.Via, fmt.Sprintf("refiled into %s", binding.LibraryRoot))
 	return nil
 }
 
@@ -748,6 +765,21 @@ func (p *Poller) ResolveLibraryDir(ctx context.Context, seriesID int64) (string,
 	b, ok := bindings[bindingID]
 	if !ok {
 		return "", nil
+	}
+	if imports, ok := p.Store.(filer.ImportStore); ok {
+		records, err := imports.ListImports(filepath.Clean(s.SourcePath), filepath.Clean(b.LibraryRoot))
+		if err != nil {
+			return "", err
+		}
+		if len(records) != 0 {
+			dir := filepath.Dir(records[0].Destination)
+			for _, record := range records[1:] {
+				if filepath.Dir(record.Destination) != dir {
+					return "", fmt.Errorf("managed files span multiple destination directories")
+				}
+			}
+			return dir, nil
+		}
 	}
 	scheme := ""
 	if p.Settings != nil {

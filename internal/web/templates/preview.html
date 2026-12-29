@@ -57,7 +57,9 @@
       <td class="td-dim">{{.ChapterCount}}</td>
       <td class="td-dim td-mono">{{.DstRoot}}</td>
       <td class="td-dim">{{.Reason}}</td>
-      <td>{{if .FileSummary}}<span class="pill pill-filed">{{.FileSummary}}</span>{{else}}<span class="td-dim">—</span>{{end}}</td>
+      <td>{{if .FileSummary}}<span class="pill pill-filed">{{.FileSummary}}</span>{{else}}<span class="td-dim">—</span>{{end}}
+        {{range .FileNotes}}<div class="td-dim">{{.}}</div>{{end}}
+      </td>
     </tr>
     {{end}}
     </tbody>

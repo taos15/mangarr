@@ -63,6 +63,52 @@
     <button type="submit" class="btn btn-secondary">Apply override</button>
   </form>
 
+  {{$sid := .SeriesID}}
+  {{with .Identity}}
+  <div class="detail-meta">
+    <div class="detail-meta-item">
+      <span class="detail-meta-label">Known titles</span>
+      <span class="detail-meta-value">{{range $i, $a := .Aliases}}{{if $i}} · {{end}}{{$a}}{{end}}</span>
+    </div>
+  </div>
+  {{range .Linked}}
+  <form method="post" action="/api/series/{{$sid}}/identity" class="detail-reclassify">
+    <input type="hidden" name="other" value="{{.ID}}">
+    <span>Linked source: <a href="/series/{{.ID}}">{{.Title}}</a> <span class="td-dim">{{.SourcePath}}{{if .Preferred}} · preferred{{end}}</span></span>
+    <button type="submit" name="action" value="separate" class="btn btn-secondary">Separate</button>
+  </form>
+  {{end}}
+  {{if .Linked}}
+  <form method="post" action="/api/series/{{$sid}}/identity" class="detail-reclassify">
+    {{if .Preferred}}<span>This is the preferred source.</span>
+    <button type="submit" name="action" value="unprefer" class="btn btn-secondary">Clear preference</button>
+    {{else}}<button type="submit" name="action" value="prefer" class="btn btn-secondary">Prefer this source for verified duplicates</button>{{end}}
+  </form>
+  {{end}}
+  {{range .Candidates}}
+  <form method="post" action="/api/series/{{$sid}}/identity" class="detail-reclassify">
+    <input type="hidden" name="other" value="{{.ID}}">
+    <span>Possible match: <a href="/series/{{.ID}}">{{.Title}}</a> <span class="td-dim">{{.SourcePath}}</span></span>
+    <button type="submit" name="action" value="link" class="btn btn-secondary">Same series</button>
+    <button type="submit" name="action" value="separate" class="btn btn-secondary">Different</button>
+  </form>
+  {{end}}
+  <form method="post" action="/api/series/{{$sid}}/identity" class="detail-reclassify">
+    <label class="detail-meta-label" for="identity-title">Add title</label>
+    <input type="text" name="title" id="identity-title" required>
+    <button type="submit" name="action" value="alias" class="btn btn-secondary">Add</button>
+  </form>
+  {{end}}
+  {{if .Others}}
+  <form method="post" action="/api/series/{{$sid}}/identity" class="detail-reclassify">
+    <label class="detail-meta-label" for="identity-other">Same series as</label>
+    <select name="other" id="identity-other" class="reclassify-select">
+      {{range .Others}}<option value="{{.ID}}">{{.Title}} ({{.SourcePath}})</option>{{end}}
+    </select>
+    <button type="submit" name="action" value="link" class="btn btn-secondary">Link</button>
+  </form>
+  {{end}}
+
   {{if .Files}}
   <div class="data-table-wrap">
   <table>
@@ -76,7 +122,6 @@
       <th class="td-right">Actions</th>
     </tr></thead>
     <tbody>
-    {{$sid := .SeriesID}}
     {{range .Files}}
     <tr>
       <td title="{{.DstPath}}">{{.FileName}}</td>
@@ -96,7 +141,18 @@
           <input type="hidden" name="name" value="{{.FileName}}">
           <button type="submit" class="btn btn-danger btn-sm">Remove</button>
         </form>
-        {{else}}<span class="td-dim">—</span>{{end}}
+        {{else if not .Choice}}<span class="td-dim">—</span>{{end}}
+        {{if .Choice}}
+        <form method="post" action="/api/series/{{$sid}}/file-choice" style="display:inline">
+          <input type="hidden" name="source" value="{{.SrcPath}}">
+          <select name="choice" class="reclassify-select">
+            <option value="">Undecided</option>
+            <option value="skip" {{if eq .Choice "skip"}}selected{{end}}>Keep existing only</option>
+            <option value="keep_both" {{if eq .Choice "keep_both"}}selected{{end}}>Keep both</option>
+          </select>
+          <button type="submit" class="btn btn-secondary btn-sm">Save</button>
+        </form>
+        {{end}}
       </td>
     </tr>
     {{end}}

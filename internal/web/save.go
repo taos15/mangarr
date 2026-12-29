@@ -22,7 +22,7 @@ var (
 
 // parseBindingsFromForm walks the form and reconstructs a []model.Binding.
 // Each binding row uses a suffix S: binding_id_S, binding_name_S,
-// binding_library_root_S, binding_kavita_lib_S, binding_default_is_adult_S.
+// binding_library_root_S, binding_kavita_lib_S, binding_komga_lib_S, binding_default_is_adult_S.
 // Rows where both Name and LibraryRoot are empty are dropped (treated as
 // abandoned edits).
 func parseBindingsFromForm(r *http.Request) ([]model.Binding, error) {
@@ -45,6 +45,7 @@ func parseBindingsFromForm(r *http.Request) ([]model.Binding, error) {
 			Name:           name,
 			LibraryRoot:    root,
 			KavitaLibID:    kavitaLib,
+			KomgaLibID:     strings.TrimSpace(r.FormValue("binding_komga_lib_" + s)),
 			DefaultIsAdult: isAdult,
 		})
 	}

@@ -436,6 +436,9 @@ func (f *fakeStore) MarkBulkJobChapterFed(jobID, chapterID int64) error {
 
 // --- Series lifecycle stubs (series-lifecycle-reconciliation) ---
 
+func (f *fakeStore) MarkLibraryChanged(path string) error                   { return nil }
+func (f *fakeStore) UnownedChapter(sourcePath, path string) (string, error) { return "", nil }
+
 func (f *fakeStore) GetSeriesByID(id int64) (model.Series, error) {
 	for _, s := range f.series {
 		if s.ID == id {
@@ -2699,6 +2702,7 @@ func TestSettingsPageRendersDownloadRootRows(t *testing.T) {
 	st := &fakeStore{
 		settings: model.Settings{
 			DownloadRoots:      []string{"/media/Downloads/suwayomi", "/media/Downloads/tranga"},
+			RootFileModes:      map[string]model.FileMode{"/media/Downloads/tranga": model.ModeCopy},
 			LibraryRoots:       map[model.ContentType]string{},
 			KavitaLibIDsByType: map[model.ContentType]int64{},
 		},
@@ -2719,6 +2723,9 @@ func TestSettingsPageRendersDownloadRootRows(t *testing.T) {
 	}
 	if !strings.Contains(body, "/media/Downloads/tranga") {
 		t.Errorf("second download root not rendered")
+	}
+	if !strings.Contains(body, `<option value="copy" selected>Copy</option>`) {
+		t.Error("saved per-root mode not selected")
 	}
 	// Each row has a Browse button — check hx-vals pattern.
 	if !strings.Contains(body, `hx-vals='js:{...browsePickerValues("download_root_0")}'`) ||
@@ -2742,10 +2749,11 @@ func TestSaveSettingsFormPostUpdatesDownloadRoots(t *testing.T) {
 	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
 
 	form := url.Values{
-		"file_mode":     {"hardlink"},
-		"rename_scheme": {"{series}/{series} - Ch.{chapter}.cbz"},
-		"poll_minutes":  {"15"},
-		"download_root": {"/media/Downloads/suwayomi", "/media/Downloads/tranga", ""}, // empty dropped
+		"file_mode":          {"hardlink"},
+		"rename_scheme":      {"{series}/{series} - Ch.{chapter}.cbz"},
+		"poll_minutes":       {"15"},
+		"download_root":      {"/media/Downloads/suwayomi", "/media/Downloads/tranga", ""}, // empty dropped
+		"download_root_mode": {"", "copy", "move"},
 	}
 	req := httptest.NewRequest(http.MethodPost, "/settings", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -2762,6 +2770,9 @@ func TestSaveSettingsFormPostUpdatesDownloadRoots(t *testing.T) {
 	}
 	if st.settings.DownloadRoots[1] != "/media/Downloads/tranga" {
 		t.Errorf("want second root=/media/Downloads/tranga, got %q", st.settings.DownloadRoots[1])
+	}
+	if len(st.settings.RootFileModes) != 1 || st.settings.RootFileModes["/media/Downloads/tranga"] != model.ModeCopy || st.settings.FileMode != model.ModeHardlink {
+		t.Fatalf("wrong root overrides or global mode: %v, %s", st.settings.RootFileModes, st.settings.FileMode)
 	}
 }
 

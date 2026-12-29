@@ -1,5 +1,6 @@
 {{define "binding-rows"}}
 {{$libs := .KavitaLibraries}}
+{{$komgaLibs := .KomgaLibraries}}
 {{range .Bindings}}
 <div class="binding-row-card" data-binding-id="{{.ID}}">
   <input type="hidden" name="binding_id_{{.ID}}" value="{{.ID}}">
@@ -39,6 +40,16 @@
         {{$current := .KavitaLibID}}
         {{if and (gt $current 0) (kavitaLibNotInList $current $libs)}}<option value="{{$current}}" data-folder="" selected>Unknown (ID: {{$current}})</option>{{end}}
         {{range $libs}}<option value="{{.ID}}" data-folder="{{kavitaLibFirstFolder .}}"{{if eq .ID $current}} selected{{end}}>{{.Name}}{{with kavitaLibFirstFolder .}} &mdash; {{.}}{{end}}</option>{{end}}
+      </select>
+    </label>
+    <label class="binding-field">
+      <span class="binding-field-label">Komga Library</span>
+      <select name="binding_komga_lib_{{.ID}}"
+        onchange="window.fillBindingRootFromKavita && window.fillBindingRootFromKavita(this)">
+        <option value="" data-folder="">(none)</option>
+        {{$komga := .KomgaLibID}}{{$found := false}}
+        {{range $komgaLibs}}{{if eq .ID $komga}}{{$found = true}}{{end}}<option value="{{.ID}}" data-folder="{{.Root}}"{{if eq .ID $komga}} selected{{end}}>{{.Name}}{{with .Root}} &mdash; {{.}}{{end}}</option>{{end}}
+        {{if and $komga (not $found)}}<option value="{{$komga}}" data-folder="" selected>Unknown (ID: {{$komga}})</option>{{end}}
       </select>
     </label>
     <label class="binding-adult">

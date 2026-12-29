@@ -104,7 +104,21 @@ func (h *Handler) apiSeriesDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		dirs := []string{series.SourcePath}
-		if dst := h.resolveSeriesDestDir(r.Context(), id); dst != "" {
+		dst := h.resolveSeriesDestDir(r.Context(), id)
+		unowned, err := h.store.UnownedChapter(series.SourcePath, dst)
+		if err != nil {
+			http.Error(w, "check library folder: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if unowned != "" {
+			http.Error(w, "no files removed: not this source's import, changed since import, or repair pending: "+unowned, http.StatusConflict)
+			return
+		}
+		if dst != "" {
+			if err := h.store.MarkLibraryChanged(dst); err != nil {
+				http.Error(w, "record library change: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 			dirs = append(dirs, dst)
 		}
 		if err := binSeriesFiles(h.recycleBin, dirs, time.Now()); err != nil {

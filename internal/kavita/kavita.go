@@ -3,6 +3,7 @@ package kavita
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -51,12 +52,12 @@ func (c *Client) authenticate(ctx context.Context) (string, error) {
 		c.base, url.QueryEscape(c.apiKey))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, nil)
 	if err != nil {
-		return "", fmt.Errorf("kavita auth request: %w", err)
+		return "", fmt.Errorf("kavita auth request: %w", withoutURL(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("kavita auth request: %w", err)
+		return "", fmt.Errorf("kavita auth request: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -73,6 +74,16 @@ func (c *Client) authenticate(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("kavita auth: empty token in response")
 	}
 	return out.Token, nil
+}
+
+// withoutURL drops the request URL, which carries the API key, from an error
+// that will be shown in Activity and Health.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }
 
 // Ping verifies that the Kavita credentials are valid by calling authenticate()

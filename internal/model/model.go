@@ -149,7 +149,8 @@ const (
 const DefaultVolumeRenameScheme = "{series}/{series} - Vol.{volume}.cbz"
 
 type Settings struct {
-	DownloadRoots []string `json:"download_roots"` // managed via UI; env seeds on first boot
+	DownloadRoots []string            `json:"download_roots"`            // managed via UI; env seeds on first boot
+	RootFileModes map[string]FileMode `json:"root_file_modes,omitempty"` // omitted roots inherit FileMode
 	FileMode      FileMode
 	RenameScheme  string // e.g. "{series}/{series} - Ch.{chapter}.cbz"
 	// VolumeRenameScheme names whole-volume archives (files whose name
@@ -161,6 +162,8 @@ type Settings struct {
 	LibraryRoots       map[ContentType]string // Manga -> /media/Library/Books/Manga, ...
 	KavitaBaseURL      string
 	KavitaAPIKey       string                // API key for Kavita plugin authentication
+	KomgaBaseURL       string                `json:"komga_base_url,omitempty"`
+	KomgaAPIKey        string                `json:"komga_api_key,omitempty"`
 	KavitaLibIDs       []int64               // legacy: flat list of library IDs (kept for compatibility)
 	KavitaLibIDsByType map[ContentType]int64 // per-type library IDs (used by poller)
 
@@ -235,12 +238,13 @@ type Settings struct {
 
 // Binding is one library destination the user has defined. Replaces the
 // closed-enum routing of v1 (Library Map). Each binding owns a filesystem
-// root and a Kavita library ID for the scan trigger.
+// root and optional, independent Kavita and Komga library IDs for scans.
 type Binding struct {
 	ID             int64  `json:"id"`
 	Name           string `json:"name"`
 	LibraryRoot    string `json:"library_root"`
 	KavitaLibID    int64  `json:"kavita_lib_id"`
+	KomgaLibID     string `json:"komga_lib_id"`
 	DefaultIsAdult bool   `json:"default_is_adult"`
 }
 
