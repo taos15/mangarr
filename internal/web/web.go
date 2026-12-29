@@ -714,7 +714,7 @@ type previewRow struct {
 
 // diskPathEntry is a labelled path within a filesystem group.
 type diskPathEntry struct {
-	Label string // e.g. "Download root" or "Manga library"
+	Label string // "Download root" or the saved binding name
 	Path  string
 }
 
@@ -786,6 +786,7 @@ type settingsPageData struct {
 	RenameExample           string
 	VolumeRenameExample     string
 	DiskRows                []fsDiskRow
+	DiskBindingsUnavailable bool
 	RecycleBinPath          string
 	RecycleBinRetentionDays int
 	BackupDir               string
@@ -1545,9 +1546,6 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 		flashMsg = "Settings saved."
 	}
 
-	// Build disk-space rows: download roots + library roots, grouped by filesystem.
-	diskRows := h.buildDiskRows(settings)
-
 	// Load backup list — treat a missing dir as empty, not an error.
 	now := time.Now()
 	entries, _ := dbbackup.List(h.backupDir) // error → nil slice → empty view
@@ -1583,9 +1581,11 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 	// error — the v1 sections below it must still be reachable until
 	// Task 8 removes them.
 	bindings, err := h.store.ListBindings()
-	if err != nil {
+	diskBindingsUnavailable := err != nil
+	if diskBindingsUnavailable {
 		bindings = nil
 	}
+	diskRows := buildDiskRows(settings.DownloadRoots, bindings)
 	// Classification rules — best-effort, same rationale as bindings above.
 	rules, err := h.store.ListRules()
 	if err != nil {
@@ -1620,6 +1620,7 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 		RenameExample:           renameExample(settings.RenameScheme),
 		VolumeRenameExample:     volumeRenameExample(settings.VolumeRenameScheme),
 		DiskRows:                diskRows,
+		DiskBindingsUnavailable: diskBindingsUnavailable,
 		RecycleBinPath:          h.recycleBinPath,
 		RecycleBinRetentionDays: h.recycleBinRetentionDays,
 		BackupDir:               h.backupCfg.Dir,
@@ -1638,8 +1639,8 @@ func (h *Handler) pageSettings(w http.ResponseWriter, r *http.Request) {
 // The "preserved edits" argument list mirrors what saveSettings has already
 // parsed at the point of failure: the to-be-saved Settings (incl Suwayomi
 // overrides + DefaultBindingID), the submitted bindings, and the submitted
-// rules. Stored chrome (disk rows, backup list, recycle bin config) is
-// re-loaded fresh because it's not user-edited in the form. Kavita
+// rules. Disk reporting uses the existing download-root preview behavior
+// but only the saved binding snapshot for library paths. Kavita
 // libraries are NOT re-fetched on the error path — placeholder selects are
 // acceptable here and we don't want a slow remote call gating the error
 // render.
@@ -1650,6 +1651,8 @@ func (h *Handler) renderSettingsWithError(
 	bindings []model.Binding,
 	rules []model.ClassificationRule,
 	msg string,
+	savedBindings []model.Binding,
+	bindingsErr error,
 ) {
 	if settings.LibraryRoots == nil {
 		settings.LibraryRoots = map[model.ContentType]string{}
@@ -1657,7 +1660,10 @@ func (h *Handler) renderSettingsWithError(
 	if settings.KavitaLibIDsByType == nil {
 		settings.KavitaLibIDsByType = map[model.ContentType]int64{}
 	}
-	diskRows := h.buildDiskRows(settings)
+	if bindingsErr != nil {
+		savedBindings = nil
+	}
+	diskRows := buildDiskRows(settings.DownloadRoots, savedBindings)
 	now := time.Now()
 	entries, _ := dbbackup.List(h.backupDir)
 	views := make([]backupEntryView, 0, len(entries))
@@ -1692,6 +1698,7 @@ func (h *Handler) renderSettingsWithError(
 		RenameExample:           renameExample(settings.RenameScheme),
 		VolumeRenameExample:     volumeRenameExample(settings.VolumeRenameScheme),
 		DiskRows:                diskRows,
+		DiskBindingsUnavailable: bindingsErr != nil,
 		RecycleBinPath:          h.recycleBinPath,
 		RecycleBinRetentionDays: h.recycleBinRetentionDays,
 		BackupDir:               h.backupCfg.Dir,
@@ -1703,10 +1710,9 @@ func (h *Handler) renderSettingsWithError(
 }
 
 // buildDiskRows gathers disk-space rows for the Settings page.
-// Download roots come from settings.DownloadRoots (UI-managed).
-// Library roots come from settings.LibraryRoots.
+// Library paths come only from the caller's saved binding snapshot.
 // Paths that share the same filesystem (same FSID) are grouped into one row.
-func (h *Handler) buildDiskRows(settings model.Settings) []fsDiskRow {
+func buildDiskRows(downloadRoots []string, bindings []model.Binding) []fsDiskRow {
 	type pathSpec struct {
 		label string
 		path  string
@@ -1714,34 +1720,28 @@ func (h *Handler) buildDiskRows(settings model.Settings) []fsDiskRow {
 	var specs []pathSpec
 
 	// Download roots first.
-	for _, p := range settings.DownloadRoots {
+	for _, p := range downloadRoots {
 		if p != "" {
 			specs = append(specs, pathSpec{"Download root", p})
 		}
 	}
 
-	// Library roots.
-	libLabels := []struct {
-		ct    model.ContentType
-		label string
-	}{
-		{model.TypeManga, "Manga library"},
-		{model.TypeManhwa, "Manhwa library"},
-		{model.TypeManhua, "Manhua library"},
-	}
-	for _, ll := range libLabels {
-		if p := settings.LibraryRoots[ll.ct]; p != "" {
-			specs = append(specs, pathSpec{ll.label, p})
+	for _, binding := range bindings {
+		if binding.LibraryRoot != "" {
+			label := binding.Name
+			if label == "" {
+				label = "Library binding"
+			}
+			specs = append(specs, pathSpec{label, binding.LibraryRoot})
 		}
 	}
 
 	// Deduplicate exact label+path combos before stat'ing.
-	seenKey := map[string]bool{}
+	seenKey := map[pathSpec]bool{}
 	var unique []pathSpec
 	for _, spec := range specs {
-		k := spec.label + "|" + spec.path
-		if !seenKey[k] {
-			seenKey[k] = true
+		if !seenKey[spec] {
+			seenKey[spec] = true
 			unique = append(unique, spec)
 		}
 	}
@@ -1984,12 +1984,13 @@ func (h *Handler) saveSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	settings.DefaultBindingID = parseDefaultBindingIDFromForm(r)
+	existing, bindingsErr := h.store.ListBindings()
 
 	// Validate the rename scheme before persisting. On failure, re-render the
 	// Settings page with the error shown inline and all form values preserved
 	// so the user does not lose in-progress edits.
 	if err := filer.ValidateSchemePair(settings.RenameScheme, settings.VolumeRenameScheme); err != nil {
-		h.renderSettingsWithError(w, r, settings, bindings, rules, "Invalid rename scheme: "+err.Error())
+		h.renderSettingsWithError(w, r, settings, bindings, rules, "Invalid rename scheme: "+err.Error(), existing, bindingsErr)
 		return
 	}
 
@@ -2001,9 +2002,8 @@ func (h *Handler) saveSettings(w http.ResponseWriter, r *http.Request) {
 	// preserved (we pass the submitted bindings/rules/settings back to the
 	// renderer, not the stored values) so they can fix the conflict
 	// without losing work.
-	existing, _ := h.store.ListBindings()
 	if err := validateBindingsNotReferenced(bindings, rules, settings.SuwayomiCategoryBindings, settings.DefaultBindingID, existing); err != nil {
-		h.renderSettingsWithError(w, r, settings, bindings, rules, err.Error())
+		h.renderSettingsWithError(w, r, settings, bindings, rules, err.Error(), existing, bindingsErr)
 		return
 	}
 
