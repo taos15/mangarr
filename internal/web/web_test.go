@@ -2799,18 +2799,9 @@ func TestBrowseFragmentReturnsFriendlyErrorForBadPath(t *testing.T) {
 }
 
 func TestDiskRowsGroupedByFSID(t *testing.T) {
-	// Two paths on the same filesystem (/tmp and a subdir of /tmp)
+	// Two disposable paths on the same filesystem
 	// should produce exactly one fsDiskRow with both paths listed.
-	dir := t.TempDir() // under /tmp — same FS
-	st := &fakeStore{
-		settings: model.Settings{
-			DownloadRoots: []string{"/tmp"},
-			LibraryRoots:  map[model.ContentType]string{model.TypeManga: dir},
-			KavitaLibIDsByType: map[model.ContentType]int64{},
-		},
-	}
-	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
-	rows := h.buildDiskRows(st.settings)
+	rows := buildDiskRows([]string{t.TempDir()}, []model.Binding{{Name: "Shared", LibraryRoot: t.TempDir()}})
 	if len(rows) != 1 {
 		t.Fatalf("want 1 row (same FS), got %d: %+v", len(rows), rows)
 	}
@@ -2831,15 +2822,7 @@ func TestDiskRowsSeparateForDifferentFSIDs(t *testing.T) {
 		t.Skip("/tmp and / share the same FSID in this environment — skip")
 	}
 
-	st := &fakeStore{
-		settings: model.Settings{
-			DownloadRoots: []string{"/tmp"},
-			LibraryRoots:  map[model.ContentType]string{model.TypeManga: "/"},
-			KavitaLibIDsByType: map[model.ContentType]int64{},
-		},
-	}
-	h := NewHandler(HandlerOpts{Store: st, Runner: &fakeRunner{}})
-	rows := h.buildDiskRows(st.settings)
+	rows := buildDiskRows([]string{"/tmp"}, []model.Binding{{Name: "Shared", LibraryRoot: "/"}})
 	if len(rows) != 2 {
 		t.Fatalf("want 2 rows (different FSIDs), got %d: %+v", len(rows), rows)
 	}

@@ -9,7 +9,7 @@
 {{if .Flash}}<div class="flash flash-ok">{{.Flash}}</div>{{end}}
 {{if .Error}}<div class="flash flash-err">{{.Error}}</div>{{end}}
 
-{{if .DiskRows}}
+{{if or .DiskRows .DiskBindingsUnavailable}}
 <!-- Disk Space -->
 <div class="settings-sections" style="margin-bottom:20px;">
   <div class="settings-card">
@@ -18,6 +18,8 @@
       <p class="settings-card-desc">Free space per filesystem. Green &lt; 75% used, orange 75–90%, red &gt; 90%.</p>
     </div>
     <div class="settings-card-body">
+      {{if .DiskBindingsUnavailable}}<p class="disk-unavailable">Library disk space unavailable: could not load saved bindings.</p>{{end}}
+      {{if .DiskRows}}
       <ul class="disk-list">
         {{range .DiskRows}}
         <li class="disk-row">
@@ -41,9 +43,13 @@
             <div class="space-bar"><div class="space-bar-fill bar-err" style="width:100%"></div></div>
           </div>
           {{end}}
+          <ul>
+            {{range .Paths}}<li>{{.Label}}: {{.Path}}</li>{{end}}
+          </ul>
         </li>
         {{end}}
       </ul>
+      {{end}}
     </div>
   </div>
 </div>
